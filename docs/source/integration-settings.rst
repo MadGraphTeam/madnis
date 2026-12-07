@@ -81,6 +81,31 @@ single-channel integration. The integral variance and reverse KL divergence are 
 alternative options. The same options are available for multi-channel training, however only the
 variance loss allows for the simultaneous optimization of channel mappings and weights.
 
+These three losses are members of the family of alpha-divergences, available as
+:py:func:`alpha_divergence <madnis.integrator.alpha_divergence>`. It interpolates between the
+reverse KL divergence (``alpha=0``), the KL divergence (``alpha=1``) and half the variance
+(``alpha=2``). Larger values of ``alpha`` put more emphasis on samples with large weights, which
+limit the unweighting efficiency. The order is set with ``functools.partial``,
+
+.. skip: next
+
+.. code-block:: python
+
+    from functools import partial
+    from madnis.integrator import alpha_divergence
+
+    integrator = Integrator(
+        ..., # other arguments
+        loss = partial(alpha_divergence, alpha=3.0)
+    )
+
+For large ``alpha``, the powers of the weights can overflow in single precision early in the
+training. In that case, :py:func:`renyi_divergence <madnis.integrator.renyi_divergence>` can be used
+in the same way. For a given ``alpha``, it has the same minima as the alpha-divergence, but its
+gradient is normalized by the mean of the weights to the power ``alpha``, such that it stays finite
+for any ``alpha``. For large ``alpha``, it approaches the logarithm of the maximum weight. As for
+the KL divergence, both losses do not train the channel weights in multi-channel integration.
+
 Further important training parameters are the batch size (``batch_size`` argument) and the learning
 rate (``learning_rate`` argument). To enable training with a variable learning rate, a learning rate
 scheduler has to be constructed. This can be done by defining a function that returns the scheduler
