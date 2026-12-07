@@ -19,6 +19,18 @@ def softclip(x: torch.Tensor, threshold: torch.Tensor = 30.0):
     return threshold * torch.arcsinh(x / threshold)
 
 
+def _softclip_integrand(
+    f_true: torch.Tensor, q_sample: torch.Tensor, threshold: float
+) -> torch.Tensor:
+    """
+    Applies the soft clipping function to the sample weights ``f_true / q_sample``, normalized
+    to a mean absolute value of one, and returns the corresponding clipped integrand values.
+    The normalization is detached, gradients with respect to ``f_true`` are kept.
+    """
+    norm = torch.mean(f_true.detach().abs() / q_sample)
+    return softclip(f_true / q_sample / norm, threshold) * q_sample * norm
+
+
 SingleChannelLoss = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 MultiChannelLoss = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None], torch.Tensor
@@ -125,8 +137,7 @@ def stratified_variance_softclip(
     if q_sample is None:
         q_sample = q_test
     if channels is None:
-        norm = torch.mean(f_true.detach().abs() / q_sample)
-        f_true = softclip(f_true / q_sample / norm, threshold) * q_sample * norm
+        f_true = _softclip_integrand(f_true, q_sample, threshold)
         abs_integral = torch.mean(f_true.detach().abs() / q_sample)
         return _variance(f_true, q_test, q_sample) / abs_integral.square()
 
@@ -135,8 +146,7 @@ def stratified_variance_softclip(
     for i in channels.unique():
         mask = channels == i
         fi, qti, qsi = f_true[mask], q_test[mask], q_sample[mask]
-        norm = torch.mean(fi.detach().abs() / qsi)
-        fi = softclip(fi / qsi / norm, threshold) * qsi * norm
+        fi = _softclip_integrand(fi, qsi, threshold)
         stddev_sum += torch.sqrt(_variance(fi, qti, qsi) + dtype_epsilon(f_true))
         abs_integral += torch.mean(fi.detach().abs() / qsi)
     return (stddev_sum / abs_integral) ** 2
@@ -235,12 +245,12 @@ def kl_divergence_softclip(
         computed KL divergence
     """
     f_true = f_true.detach().abs()
-    weight = f_true / q_sample
-    weight /= weight.abs().mean()
-    clipped_weight = softclip(weight, threshold)
+    f_true /= (f_true / q_sample).abs().mean()
+    # the clipped weights are not normalized again, which shifts the loss by a small constant
+    f_true = _softclip_integrand(f_true, q_sample, threshold)
     log_q = torch.log(q_test)
-    log_f = torch.log(clipped_weight * q_sample + dtype_epsilon(f_true))
-    return torch.mean(clipped_weight * (log_f - log_q))
+    log_f = torch.log(f_true + dtype_epsilon(f_true))
+    return torch.mean(f_true / q_sample * (log_f - log_q))
 
 
 @multi_channel_loss
@@ -334,17 +344,6 @@ def alpha_divergence_softclip(
     """
     f_true = _softclip_integrand(f_true.detach().abs(), q_sample, threshold)
     return _alpha_divergence(f_true, q_test, q_sample, alpha)
-
-
-def _softclip_integrand(
-    f_true: torch.Tensor, q_sample: torch.Tensor, threshold: float
-) -> torch.Tensor:
-    """
-    Applies the soft clipping function to the sample weights ``f_true / q_sample``, normalized
-    to mean one, and returns the corresponding clipped integrand values.
-    """
-    norm = torch.mean(f_true / q_sample)
-    return softclip(f_true / q_sample / norm, threshold) * q_sample * norm
 
 
 def _alpha_divergence(
