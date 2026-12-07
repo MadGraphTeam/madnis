@@ -9,10 +9,12 @@ from .integrand import Integrand
 from .integrator import Integrator, SampleBatch, TrainingStatus
 from .losses import (
     alpha_divergence,
+    alpha_divergence_softclip,
     kl_divergence,
     kl_divergence_softclip,
     multi_channel_loss,
     renyi_divergence,
+    renyi_divergence_softclip,
     rkl_divergence,
     stratified_variance,
     stratified_variance_softclip,
@@ -46,7 +48,9 @@ __all__ = [
     "kl_divergence_softclip",
     "rkl_divergence",
     "alpha_divergence",
+    "alpha_divergence_softclip",
     "renyi_divergence",
+    "renyi_divergence_softclip",
     "ChannelGroup",
     "ChannelData",
     "ChannelGrouping",

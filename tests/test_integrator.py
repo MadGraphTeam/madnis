@@ -12,9 +12,11 @@ import torch
 from madnis.integrator import ChannelGrouping, Integrand, Integrator, SampleBatch
 from madnis.integrator.losses import (
     alpha_divergence,
+    alpha_divergence_softclip,
     kl_divergence,
     kl_divergence_softclip,
     renyi_divergence,
+    renyi_divergence_softclip,
     rkl_divergence,
     stratified_variance,
     variance,
@@ -83,6 +85,8 @@ def assert_weights_unbiased(weights: torch.Tensor, expected: float):
         partial(renyi_divergence, alpha=4.0),
         alpha_divergence,
         partial(alpha_divergence, alpha=3.0),
+        partial(alpha_divergence_softclip, alpha=3.0),
+        partial(renyi_divergence_softclip, alpha=4.0),
     ],
     ids=lambda loss: getattr(loss, "__name__", None)
     or f"{loss.func.__name__}_alpha{loss.keywords['alpha']}",

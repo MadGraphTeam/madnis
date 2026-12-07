@@ -106,6 +106,14 @@ gradient is normalized by the mean of the weights to the power ``alpha``, such t
 for any ``alpha``. For large ``alpha``, it approaches the logarithm of the maximum weight. As for
 the KL divergence, both losses do not train the channel weights in multi-channel integration.
 
+Both losses also come in soft-clipped versions,
+:py:func:`alpha_divergence_softclip <madnis.integrator.alpha_divergence_softclip>` and
+:py:func:`renyi_divergence_softclip <madnis.integrator.renyi_divergence_softclip>`, which apply a
+soft clipping function to the sample weights before the loss is computed. The transition point is
+set with the ``threshold`` argument (default 30, in units of the mean weight). Since the gradient
+contribution of a sample grows like its weight to the power ``alpha``, larger values of ``alpha``
+need a lower threshold to prevent single samples from dominating the gradient.
+
 Further important training parameters are the batch size (``batch_size`` argument) and the learning
 rate (``learning_rate`` argument). To enable training with a variable learning rate, a learning rate
 scheduler has to be constructed. This can be done by defining a function that returns the scheduler

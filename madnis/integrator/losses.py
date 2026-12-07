@@ -291,9 +291,10 @@ def alpha_divergence(
       - ``alpha = 2``: half of ``variance``, with identical gradients up to the factor 1/2
 
     Larger ``alpha`` puts more emphasis on large weights. For large ``alpha`` and float32, the
-    power ``w^alpha`` can overflow early in the training, in that case use ``renyi_divergence``.
-    Use ``functools.partial(alpha_divergence, alpha=...)`` to pass it to the integrator. As in
-    ``kl_divergence``, ``f_true`` is detached, so trainable channel weights receive no gradient.
+    power ``w^alpha`` can overflow early in the training, in that case use ``renyi_divergence``
+    or ``alpha_divergence_softclip``. Use ``functools.partial(alpha_divergence, alpha=...)`` to
+    pass it to the integrator. As in ``kl_divergence``, ``f_true`` is detached, so trainable
+    channel weights receive no gradient.
 
     Args:
         f_true: normalized integrand values
@@ -304,7 +305,52 @@ def alpha_divergence(
     Returns:
         computed alpha-divergence
     """
-    f_true = f_true.detach().abs()
+    return _alpha_divergence(f_true.detach().abs(), q_test, q_sample, alpha)
+
+
+@multi_channel_loss
+def alpha_divergence_softclip(
+    f_true: torch.Tensor,
+    q_test: torch.Tensor,
+    q_sample: torch.Tensor,
+    alpha: float = 2.0,
+    threshold: float = 30.0,
+) -> torch.Tensor:
+    """
+    Computes the alpha-divergence as in ``alpha_divergence``, after applying a soft clipping
+    function to the sample weights ``f_true / q_sample``, normalized to mean one. This limits
+    the gradient contribution of single samples with very large weights. Weights well below
+    the threshold are not affected, so the minimum is unchanged once the weights are small.
+
+    Args:
+        f_true: normalized integrand values
+        q_test: estimated function/probability
+        q_sample: sampling probability
+        channels: channel indices or None in the single-channel case
+        alpha: order of the divergence
+        threshold: approximate point of transition between linear and logarithmic behavior
+    Returns:
+        computed alpha-divergence
+    """
+    f_true = _softclip_integrand(f_true.detach().abs(), q_sample, threshold)
+    return _alpha_divergence(f_true, q_test, q_sample, alpha)
+
+
+def _softclip_integrand(
+    f_true: torch.Tensor, q_sample: torch.Tensor, threshold: float
+) -> torch.Tensor:
+    """
+    Applies the soft clipping function to the sample weights ``f_true / q_sample``, normalized
+    to mean one, and returns the corresponding clipped integrand values.
+    """
+    norm = torch.mean(f_true / q_sample)
+    return softclip(f_true / q_sample / norm, threshold) * q_sample * norm
+
+
+def _alpha_divergence(
+    f_true: torch.Tensor, q_test: torch.Tensor, q_sample: torch.Tensor, alpha: float
+) -> torch.Tensor:
+    """Implementation of ``alpha_divergence`` for detached, non-negative ``f_true``"""
     f_true = f_true / torch.mean(f_true / q_sample)
     ratio = q_test / q_sample
     w = f_true / q_test
@@ -346,6 +392,7 @@ def renyi_divergence(
 
     Use ``functools.partial(renyi_divergence, alpha=...)`` to pass it to the integrator. As in
     ``kl_divergence``, ``f_true`` is detached, so trainable channel weights receive no gradient.
+    A soft-clipped version is available as ``renyi_divergence_softclip``.
 
     Args:
         f_true: normalized integrand values
@@ -356,7 +403,41 @@ def renyi_divergence(
     Returns:
         computed Rényi divergence
     """
-    f_true = f_true.detach().abs()
+    return _renyi_divergence(f_true.detach().abs(), q_test, q_sample, alpha)
+
+
+@multi_channel_loss
+def renyi_divergence_softclip(
+    f_true: torch.Tensor,
+    q_test: torch.Tensor,
+    q_sample: torch.Tensor,
+    alpha: float = 2.0,
+    threshold: float = 30.0,
+) -> torch.Tensor:
+    """
+    Computes the Rényi divergence as in ``renyi_divergence``, after applying a soft clipping
+    function to the sample weights ``f_true / q_sample``, normalized to mean one. This limits
+    the gradient contribution of single samples with very large weights. Weights well below
+    the threshold are not affected, so the minimum is unchanged once the weights are small.
+
+    Args:
+        f_true: normalized integrand values
+        q_test: estimated function/probability
+        q_sample: sampling probability
+        channels: channel indices or None in the single-channel case
+        alpha: order of the divergence, must be positive
+        threshold: approximate point of transition between linear and logarithmic behavior
+    Returns:
+        computed Rényi divergence
+    """
+    f_true = _softclip_integrand(f_true.detach().abs(), q_sample, threshold)
+    return _renyi_divergence(f_true, q_test, q_sample, alpha)
+
+
+def _renyi_divergence(
+    f_true: torch.Tensor, q_test: torch.Tensor, q_sample: torch.Tensor, alpha: float
+) -> torch.Tensor:
+    """Implementation of ``renyi_divergence`` for detached, non-negative ``f_true``"""
     f_true = f_true / torch.mean(f_true / q_sample)
     log_f = torch.log(f_true + dtype_epsilon(f_true))
     # measure change from the sampling density to p

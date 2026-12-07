@@ -5,10 +5,12 @@ import torch
 
 from madnis.integrator import (
     alpha_divergence,
+    alpha_divergence_softclip,
     kl_divergence,
     kl_divergence_softclip,
     multi_channel_loss,
     renyi_divergence,
+    renyi_divergence_softclip,
     rkl_divergence,
     stratified_variance,
     stratified_variance_softclip,
@@ -23,7 +25,9 @@ ALL_LOSSES = [
     kl_divergence_softclip,
     rkl_divergence,
     renyi_divergence,
+    renyi_divergence_softclip,
     alpha_divergence,
+    alpha_divergence_softclip,
 ]
 
 
@@ -256,3 +260,65 @@ def test_alpha_divergence_gradient_vanishes_for_perfect_density(alpha):
     q = (f / 1.5).requires_grad_()
     alpha_divergence(f, q, q.detach(), alpha=alpha).backward()
     torch.testing.assert_close(q.grad, torch.zeros_like(q), atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [alpha_divergence_softclip, renyi_divergence_softclip],
+    ids=lambda l: l.__name__,
+)
+@pytest.mark.parametrize("alpha", [0.5, 1.0, 2.0, 3.0])
+@pytest.mark.parametrize("multichannel", [False, True])
+def test_alpha_renyi_softclip_threshold(loss, alpha, multichannel):
+    """a large threshold reproduces the unclipped loss, a small one changes it"""
+    unclipped = {
+        alpha_divergence_softclip: alpha_divergence,
+        renyi_divergence_softclip: renyi_divergence,
+    }[loss]
+    f, q = samples()
+    channels = torch.arange(len(f)) % 3 if multichannel else None
+    torch.testing.assert_close(
+        loss(f, q, q, channels, alpha=alpha, threshold=1e6),
+        unclipped(f, q, q, channels, alpha=alpha),
+    )
+    assert loss(f, q, q, channels, alpha=alpha, threshold=0.1) != unclipped(
+        f, q, q, channels, alpha=alpha
+    )
+
+
+def _outlier_gradient(loss, alpha, **kwargs):
+    """gradient with respect to q_test for samples where the first weight is very large"""
+    f, q = samples()
+    f = f.clone()
+    f[0] *= 1000
+    q_test = q.clone().requires_grad_()
+    loss(f, q_test, q, alpha=alpha, **kwargs).backward()
+    return q_test.grad
+
+
+@pytest.mark.parametrize(
+    "loss, clipped_loss",
+    [
+        (alpha_divergence, alpha_divergence_softclip),
+        (renyi_divergence, renyi_divergence_softclip),
+    ],
+    ids=["alpha_divergence", "renyi_divergence"],
+)
+@pytest.mark.parametrize("alpha", [2.0, 3.0])
+def test_softclip_reduces_outlier_share(loss, clipped_loss, alpha):
+    """soft clipping reduces the share of the gradient from a sample with a very large weight"""
+
+    def share(grad):
+        return grad[0].abs() / grad.abs().sum()
+
+    share_unclipped = share(_outlier_gradient(loss, alpha))
+    share_default = share(_outlier_gradient(clipped_loss, alpha))
+    share_low = share(_outlier_gradient(clipped_loss, alpha, threshold=5.0))
+    assert share_low < share_default < share_unclipped
+
+
+@pytest.mark.parametrize("alpha", [2.0, 3.0])
+def test_alpha_divergence_softclip_limits_gradient_norm(alpha):
+    norm_unclipped = _outlier_gradient(alpha_divergence, alpha).norm()
+    norm_clipped = _outlier_gradient(alpha_divergence_softclip, alpha).norm()
+    assert norm_clipped < 0.1 * norm_unclipped
