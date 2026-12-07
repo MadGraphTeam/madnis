@@ -77,6 +77,37 @@ def multi_channel_loss(loss: SingleChannelLoss) -> MultiChannelLoss:
     return wrapped_multi
 
 
+def log_loss(loss: MultiChannelLoss, offset: float = 0.0) -> MultiChannelLoss:
+    """
+    Wraps a loss function such that the logarithm of its value, ``log(offset + loss)``, is used
+    for the training. The minimum is unchanged, but the gradient is divided by
+    ``offset + loss``. The gradient of the variance is proportional to the remaining standard
+    deviation, so it shrinks during the training, while the second-moment estimate of the Adam
+    optimizer keeps the large gradients of the first steps and the step size becomes small.
+    The logarithm removes this effect. Use it only for losses that are positive and vanish for
+    a perfect density, for example the (stratified) variance and the alpha-divergence with
+    ``alpha > 1``.
+      - ``offset = 0``: ``log(loss)``, the gradient is divided by the loss at every step
+      - ``offset = 1`` with ``variance`` or ``stratified_variance``, which are normalized to the
+        squared integral: ``log(1 + loss)``, the Rényi divergence of order 2 for a single
+        channel. It behaves like ``log(loss)`` while the relative standard deviation is above
+        one and like the loss itself once it is below one.
+
+    Args:
+        loss: loss function with the signature of a multi-channel loss
+        offset: non-negative constant added to the loss before taking the logarithm
+    Returns:
+        loss function that returns ``log(offset + loss)``
+    """
+
+    @wraps(loss)
+    def wrapped_log(*args, **kwargs) -> torch.Tensor:
+        value = loss(*args, **kwargs) + offset
+        return torch.log(value.clamp(min=torch.finfo(value.dtype).tiny))
+
+    return wrapped_log
+
+
 def stratified_variance(
     f_true: torch.Tensor,
     q_test: torch.Tensor,

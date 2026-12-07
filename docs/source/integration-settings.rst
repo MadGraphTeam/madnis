@@ -141,6 +141,31 @@ For the alpha- and Rényi divergences, the gradient contribution of a sample gro
 to the power ``alpha``. Larger values of ``alpha`` therefore need a lower threshold to prevent
 single samples from dominating the gradient.
 
+The gradient of the variance loss is proportional to the remaining standard deviation, so it
+shrinks during the training. The second-moment estimate of the Adam optimizer keeps the large
+gradients of the first steps, and the step size shrinks with it. Wrapping a loss with
+:py:func:`log_loss <madnis.integrator.log_loss>` trains on its logarithm instead. The minimum is
+unchanged, but the gradient is divided by the current value of the loss, which removes this
+effect. The same holds for the alpha-divergence with ``alpha > 1``, where the effect is much
+stronger. With ``offset=1``, the wrapper returns ``log(1 + loss)``, which is the Rényi divergence
+of order 2 for the single-channel variance. It behaves like the logarithm while the relative
+standard deviation is above one and like the variance itself once it is below one. Soft clipping
+is still useful together with the logarithm for integrands with heavy tails. Gradient clipping
+with ``grad_clip_threshold`` fixes the norm of every step whenever the threshold is below the
+typical gradient norm, which removes the effect of the logarithm.
+
+.. skip: next
+
+.. code-block:: python
+
+    from functools import partial
+    from madnis.integrator import log_loss, stratified_variance_softclip
+
+    integrator = Integrator(
+        ..., # other arguments
+        loss = log_loss(partial(stratified_variance_softclip, threshold=30.0))
+    )
+
 Further important training parameters are the batch size (``batch_size`` argument) and the learning
 rate (``learning_rate`` argument). To enable training with a variable learning rate, a learning rate
 scheduler has to be constructed. This can be done by defining a function that returns the scheduler

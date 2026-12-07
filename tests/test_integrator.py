@@ -15,10 +15,12 @@ from madnis.integrator.losses import (
     alpha_divergence_softclip,
     kl_divergence,
     kl_divergence_softclip,
+    log_loss,
     renyi_divergence,
     renyi_divergence_softclip,
     rkl_divergence,
     stratified_variance,
+    stratified_variance_softclip,
     variance,
 )
 from madnis.nn import Flow
@@ -87,6 +89,14 @@ def assert_weights_unbiased(weights: torch.Tensor, expected: float):
         partial(alpha_divergence, alpha=3.0),
         partial(alpha_divergence_softclip, alpha=3.0),
         partial(renyi_divergence_softclip, alpha=4.0),
+        pytest.param(log_loss(stratified_variance), id="log_stratified_variance"),
+        pytest.param(
+            log_loss(partial(stratified_variance_softclip, threshold=5.0)),
+            id="log_stratified_variance_softclip",
+        ),
+        pytest.param(
+            log_loss(stratified_variance, offset=1.0), id="log1p_stratified_variance"
+        ),
     ],
     ids=lambda loss: getattr(loss, "__name__", None)
     or f"{loss.func.__name__}_alpha{loss.keywords['alpha']}",

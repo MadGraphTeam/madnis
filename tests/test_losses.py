@@ -1,5 +1,7 @@
 """Tests for the loss functions"""
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -8,6 +10,7 @@ from madnis.integrator import (
     alpha_divergence_softclip,
     kl_divergence,
     kl_divergence_softclip,
+    log_loss,
     multi_channel_loss,
     renyi_divergence,
     renyi_divergence_softclip,
@@ -322,3 +325,58 @@ def test_alpha_divergence_softclip_limits_gradient_norm(alpha):
     norm_unclipped = _outlier_gradient(alpha_divergence, alpha).norm()
     norm_clipped = _outlier_gradient(alpha_divergence_softclip, alpha).norm()
     assert norm_clipped < 0.1 * norm_unclipped
+
+
+@pytest.mark.parametrize("multichannel", [False, True])
+@pytest.mark.parametrize(
+    "loss",
+    [stratified_variance, partial(stratified_variance_softclip, threshold=5.0)],
+    ids=["stratified_variance", "stratified_variance_softclip"],
+)
+def test_log_loss_value_and_gradient(loss, multichannel):
+    """log_loss returns log(L) and its gradient is the gradient of L divided by L"""
+    f, q = samples()
+    channels = torch.arange(len(f)) % 3 if multichannel else None
+    q_test = (q * (1 + 0.1 * torch.sin(7 * q))).requires_grad_()
+    q_ref = q_test.detach().clone().requires_grad_()
+    value = log_loss(loss)(f, q_test, q, channels)
+    ref = loss(f, q_ref, q, channels)
+    torch.testing.assert_close(value, torch.log(ref))
+    value.backward()
+    (ref / ref.detach()).backward()
+    torch.testing.assert_close(q_test.grad, q_ref.grad)
+
+
+def test_log_loss_passes_kwargs():
+    """keyword arguments like alpha are passed on to the wrapped loss"""
+    f, q = samples()
+    q_test = q * (1 + 0.1 * torch.sin(7 * q))
+    torch.testing.assert_close(
+        log_loss(alpha_divergence)(f, q_test, q, alpha=3.0),
+        torch.log(alpha_divergence(f, q_test, q, alpha=3.0)),
+    )
+
+
+@pytest.mark.parametrize("multichannel", [False, True])
+def test_log_loss_offset_value_and_gradient(multichannel):
+    """with an offset, log_loss returns log(offset + L) and divides the gradient by offset + L"""
+    f, q = samples()
+    channels = torch.arange(len(f)) % 3 if multichannel else None
+    q_test = (q * (1 + 0.1 * torch.sin(7 * q))).requires_grad_()
+    q_ref = q_test.detach().clone().requires_grad_()
+    value = log_loss(stratified_variance, offset=1.0)(f, q_test, q, channels)
+    ref = stratified_variance(f, q_ref, q, channels)
+    torch.testing.assert_close(value, torch.log1p(ref))
+    value.backward()
+    (ref / (1.0 + ref.detach())).backward()
+    torch.testing.assert_close(q_test.grad, q_ref.grad)
+
+
+def test_log_loss_offset_one_is_renyi2():
+    """log(1 + variance) equals the Rényi divergence of order 2 for one channel"""
+    f, q = samples()
+    q_test = q * (1 + 0.1 * torch.sin(7 * q))
+    torch.testing.assert_close(
+        log_loss(variance, offset=1.0)(f, q_test, q_test),
+        renyi_divergence(f, q_test, q_test, alpha=2.0),
+    )
