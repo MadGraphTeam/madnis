@@ -76,12 +76,17 @@ Training hyperparameters
 
 There are several hyperparameters that affect the network training that can be set when the
 constructor of :py:class:`Integrator <madnis.integrator.Integrator>` is called. The loss function
-can be changed using the ``loss`` argument. By default, the KL divergence will be used for
-single-channel integration. The integral variance and reverse KL divergence are available as
-alternative options. The same options are available for multi-channel training, however only the
-variance loss allows for the simultaneous optimization of channel mappings and weights.
+can be changed using the ``loss`` argument. By default, the KL divergence
+(:py:func:`kl_divergence <madnis.integrator.kl_divergence>`) is used for single-channel
+integration and the stratified variance
+(:py:func:`stratified_variance <madnis.integrator.stratified_variance>`) for multi-channel
+integration. The integral variance (:py:func:`variance <madnis.integrator.variance>`) and the
+reverse KL divergence (:py:func:`rkl_divergence <madnis.integrator.rkl_divergence>`) are available
+as alternative options. The same options are available for multi-channel training, however only
+the variance losses allow for the simultaneous optimization of channel mappings and weights.
 
-These three losses are members of the family of alpha-divergences, available as
+The KL divergence, the reverse KL divergence and the variance are members of the family of
+alpha-divergences, available as
 :py:func:`alpha_divergence <madnis.integrator.alpha_divergence>`. It interpolates between the
 reverse KL divergence (``alpha=0``), the KL divergence (``alpha=1``) and half the variance
 (``alpha=2``). Larger values of ``alpha`` put more emphasis on samples with large weights, which
@@ -106,13 +111,35 @@ gradient is normalized by the mean of the weights to the power ``alpha``, such t
 for any ``alpha``. For large ``alpha``, it approaches the logarithm of the maximum weight. As for
 the KL divergence, both losses do not train the channel weights in multi-channel integration.
 
-Both losses also come in soft-clipped versions,
-:py:func:`alpha_divergence_softclip <madnis.integrator.alpha_divergence_softclip>` and
-:py:func:`renyi_divergence_softclip <madnis.integrator.renyi_divergence_softclip>`, which apply a
-soft clipping function to the sample weights before the loss is computed. The transition point is
-set with the ``threshold`` argument (default 30, in units of the mean weight). Since the gradient
-contribution of a sample grows like its weight to the power ``alpha``, larger values of ``alpha``
-need a lower threshold to prevent single samples from dominating the gradient.
+Rare samples with very large weights can dominate the gradient, in particular early in the
+training. For this reason, soft-clipped versions of several losses are available,
+
+- :py:func:`kl_divergence_softclip <madnis.integrator.kl_divergence_softclip>`
+- :py:func:`stratified_variance_softclip <madnis.integrator.stratified_variance_softclip>`
+- :py:func:`alpha_divergence_softclip <madnis.integrator.alpha_divergence_softclip>`
+- :py:func:`renyi_divergence_softclip <madnis.integrator.renyi_divergence_softclip>`
+
+They apply the function ``threshold * arcsinh(w / threshold)`` to the sample weights
+``w = f / q_sample``, normalized to mean one, before the loss is computed. It is approximately
+linear for weights well below the threshold and logarithmic above, so only the tail of the weight
+distribution is affected. The threshold is set with the ``threshold`` argument and defaults to 30,
+in units of the mean weight. Like the order ``alpha``, it is passed with ``functools.partial``,
+
+.. skip: next
+
+.. code-block:: python
+
+    from functools import partial
+    from madnis.integrator import alpha_divergence_softclip
+
+    integrator = Integrator(
+        ..., # other arguments
+        loss = partial(alpha_divergence_softclip, alpha=3.0, threshold=10.0)
+    )
+
+For the alpha- and Rényi divergences, the gradient contribution of a sample grows like its weight
+to the power ``alpha``. Larger values of ``alpha`` therefore need a lower threshold to prevent
+single samples from dominating the gradient.
 
 Further important training parameters are the batch size (``batch_size`` argument) and the learning
 rate (``learning_rate`` argument). To enable training with a variable learning rate, a learning rate
