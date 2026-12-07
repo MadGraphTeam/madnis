@@ -266,3 +266,106 @@ def rkl_divergence(
     log_q = torch.log(q_test)
     log_f = torch.log(f_true + dtype_epsilon(f_true))
     return torch.mean(ratio * (log_q - log_f))
+
+
+@multi_channel_loss
+def alpha_divergence(
+    f_true: torch.Tensor,
+    q_test: torch.Tensor,
+    q_sample: torch.Tensor,
+    alpha: float = 2.0,
+) -> torch.Tensor:
+    """
+    Computes the alpha-divergence (Amari / Cressie-Read power divergence) between the normalized
+    integrand ``p`` and the density ``q_test``,
+
+        D_alpha(p || q_test) = E_{q_test}[w^alpha - 1 - alpha * (w - 1)] / (alpha * (alpha - 1)),
+
+    with ``w = p / q_test``, using importance sampling with the sampling probability
+    ``q_sample``. The gradient is a likelihood gradient with per-sample weights
+    ``-(q_test / q_sample) * (w^alpha - 1) / alpha``, which vanish for a perfect density.
+
+      - ``alpha = 0``: reverse KL divergence, same value as ``rkl_divergence`` for
+        ``q_test = q_sample``
+      - ``alpha = 1``: KL divergence, same value as ``kl_divergence`` for ``q_test = q_sample``
+      - ``alpha = 2``: half of ``variance``, with identical gradients up to the factor 1/2
+
+    Larger ``alpha`` puts more emphasis on large weights. For large ``alpha`` and float32, the
+    power ``w^alpha`` can overflow early in the training, in that case use ``renyi_divergence``.
+    Use ``functools.partial(alpha_divergence, alpha=...)`` to pass it to the integrator. As in
+    ``kl_divergence``, ``f_true`` is detached, so trainable channel weights receive no gradient.
+
+    Args:
+        f_true: normalized integrand values
+        q_test: estimated function/probability
+        q_sample: sampling probability
+        channels: channel indices or None in the single-channel case
+        alpha: order of the divergence
+    Returns:
+        computed alpha-divergence
+    """
+    f_true = f_true.detach().abs()
+    f_true = f_true / torch.mean(f_true / q_sample)
+    ratio = q_test / q_sample
+    w = f_true / q_test
+    if abs(alpha) < 1e-6:
+        log_w = torch.log(f_true + dtype_epsilon(f_true)) - torch.log(q_test)
+        phi = w - 1.0 - log_w
+    elif abs(alpha - 1.0) < 1e-6:
+        log_w = torch.log(f_true + dtype_epsilon(f_true)) - torch.log(q_test)
+        phi = w * log_w - w + 1.0
+    else:
+        phi = (w**alpha - 1.0 - alpha * (w - 1.0)) / (alpha * (alpha - 1.0))
+    return torch.mean(ratio * phi)
+
+
+@multi_channel_loss
+def renyi_divergence(
+    f_true: torch.Tensor,
+    q_test: torch.Tensor,
+    q_sample: torch.Tensor,
+    alpha: float = 2.0,
+) -> torch.Tensor:
+    """
+    Computes the Rényi divergence of order ``alpha`` between the normalized integrand ``p`` and
+    the density ``q_test``,
+
+        D_alpha(p || q_test) = 1 / (alpha - 1) * log E_{q_test}[w^alpha],  w = p / q_test,
+
+    using importance sampling with the sampling probability ``q_sample`` and self-normalized
+    weights. The gradient is a likelihood gradient with per-sample weights proportional to
+    ``(p / q_sample) * w^(alpha - 1)``, so larger ``alpha`` puts more emphasis on large weights.
+
+      - ``alpha = 1``: KL divergence, identical to ``kl_divergence``
+      - ``alpha = 2``: ``log(1 + variance)``, same stationary points as ``variance``
+      - ``alpha -> inf``: ``log`` of the maximum weight, i.e. ``-log`` of the unweighting
+        efficiency
+
+    It has the same stationary points as ``alpha_divergence`` of the same order. The log
+    normalizes the gradient by ``E[w^alpha]``, which keeps it finite for large ``alpha``.
+
+    Use ``functools.partial(renyi_divergence, alpha=...)`` to pass it to the integrator. As in
+    ``kl_divergence``, ``f_true`` is detached, so trainable channel weights receive no gradient.
+
+    Args:
+        f_true: normalized integrand values
+        q_test: estimated function/probability
+        q_sample: sampling probability
+        channels: channel indices or None in the single-channel case
+        alpha: order of the divergence, must be positive
+    Returns:
+        computed Rényi divergence
+    """
+    f_true = f_true.detach().abs()
+    f_true = f_true / torch.mean(f_true / q_sample)
+    log_f = torch.log(f_true + dtype_epsilon(f_true))
+    # measure change from the sampling density to p
+    log_is = log_f - torch.log(q_sample)
+    # weight of the current density, carries the gradient
+    log_w = log_f - torch.log(q_test)
+    if abs(alpha - 1.0) < 1e-6:
+        return torch.sum(torch.softmax(log_is, dim=0) * log_w)
+    return (
+        torch.logsumexp(log_is + (alpha - 1.0) * log_w, dim=0)
+        - torch.logsumexp(log_is, dim=0)
+    ) / (alpha - 1.0)

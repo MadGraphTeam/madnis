@@ -4,9 +4,11 @@ import pytest
 import torch
 
 from madnis.integrator import (
+    alpha_divergence,
     kl_divergence,
     kl_divergence_softclip,
     multi_channel_loss,
+    renyi_divergence,
     rkl_divergence,
     stratified_variance,
     stratified_variance_softclip,
@@ -20,6 +22,8 @@ ALL_LOSSES = [
     kl_divergence,
     kl_divergence_softclip,
     rkl_divergence,
+    renyi_divergence,
+    alpha_divergence,
 ]
 
 
@@ -94,7 +98,10 @@ def test_stratified_variance_softclip_threshold(multichannel):
     )
 
 
-@pytest.mark.parametrize("loss", [variance, kl_divergence, rkl_divergence])
+@pytest.mark.parametrize(
+    "loss",
+    [variance, kl_divergence, rkl_divergence, renyi_divergence, alpha_divergence],
+)
 def test_multi_channel_loss_sums_channels(loss):
     f, q = samples()
     channels = torch.arange(len(f)) % 3
@@ -137,3 +144,115 @@ def test_stratified_losses_default_sampling_probability(loss):
     channels = torch.arange(len(f)) % 2
     torch.testing.assert_close(loss(f, q), loss(f, q, q))
     torch.testing.assert_close(loss(f, q, None, channels), loss(f, q, q, channels))
+
+
+def test_renyi_alpha_one_is_kl():
+    f, q = samples()
+    torch.testing.assert_close(
+        renyi_divergence(f, q, q, alpha=1.0), kl_divergence(f, q, q)
+    )
+    torch.testing.assert_close(
+        renyi_divergence(f, q, q, alpha=1.0 + 1e-4),
+        kl_divergence(f, q, q),
+        rtol=1e-3,
+        atol=0,
+    )
+
+
+def test_renyi_alpha_two_is_log_variance():
+    """for q_test = q_sample, D_2 = log(1 + relative variance of the weights)"""
+    f, q = samples()
+    torch.testing.assert_close(
+        renyi_divergence(f, q, q, alpha=2.0), torch.log1p(variance(f, q, q))
+    )
+
+
+def test_renyi_large_alpha_is_log_max_weight():
+    f, q = samples()
+    weights = f / q
+    expected = (weights.max() / weights.mean()).log()
+    torch.testing.assert_close(
+        renyi_divergence(f, q, q, alpha=1e4), expected, atol=2e-3, rtol=0
+    )
+
+
+def test_renyi_monotonic_in_alpha():
+    f, q = samples()
+    values = torch.stack(
+        [renyi_divergence(f, q, q, alpha=a) for a in [0.5, 1.0, 1.5, 2.0, 4.0, 8.0]]
+    )
+    assert (values.diff() > 0).all()
+
+
+@pytest.mark.parametrize("alpha", [1.0, 2.0, 4.0])
+def test_renyi_gradient_is_weighted_likelihood_gradient(alpha):
+    """d D_alpha / d log q_test = -(p / q_sample) w^(alpha - 1), self-normalized"""
+    f, q = samples()
+    q_sample = q
+    q_test = (q * (1 + 0.1 * torch.linspace(-1, 1, len(q), dtype=q.dtype))).detach()
+    log_q_test = q_test.log().requires_grad_()
+    renyi_divergence(f, log_q_test.exp(), q_sample, alpha=alpha).backward()
+    p = f / (f / q_sample).mean()
+    weights = p / q_sample * (p / q_test) ** (alpha - 1)
+    torch.testing.assert_close(log_q_test.grad, -weights / weights.sum())
+
+
+def test_alpha_divergence_limits():
+    """alpha = 0, 1, 2 give the reverse KL, KL and half the variance"""
+    f, q = samples()
+    torch.testing.assert_close(
+        alpha_divergence(f, q, q, alpha=0.0), rkl_divergence(f, q, q)
+    )
+    torch.testing.assert_close(
+        alpha_divergence(f, q, q, alpha=1.0), kl_divergence(f, q, q)
+    )
+    torch.testing.assert_close(
+        alpha_divergence(f, q, q, alpha=2.0), variance(f, q, q) / 2
+    )
+    for alpha in [0.0, 1.0]:
+        torch.testing.assert_close(
+            alpha_divergence(f, q, q, alpha=alpha + 1e-4),
+            alpha_divergence(f, q, q, alpha=alpha),
+            rtol=1e-3,
+            atol=0,
+        )
+
+
+def _shifted_test_density(q):
+    return (q * (1 + 0.1 * torch.linspace(-1, 1, len(q), dtype=q.dtype))).detach()
+
+
+def test_alpha_two_matches_variance_off_policy():
+    """value and gradient equal half the variance loss, also for q_test != q_sample"""
+    f, q = samples()
+    q_test = _shifted_test_density(q)
+    qa, qv = q_test.clone().requires_grad_(), q_test.clone().requires_grad_()
+    loss_a, loss_v = alpha_divergence(f, qa, q, alpha=2.0), variance(f, qv, q)
+    torch.testing.assert_close(loss_a, loss_v / 2)
+    loss_a.backward()
+    loss_v.backward()
+    torch.testing.assert_close(qa.grad, qv.grad / 2)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 1.0, 2.0, 3.0])
+def test_alpha_divergence_gradient(alpha):
+    """d D_alpha / d log q_test = -(q_test / q_sample) (w^alpha - 1) / (alpha N)"""
+    f, q = samples()
+    q_test = _shifted_test_density(q)
+    log_q_test = q_test.log().requires_grad_()
+    alpha_divergence(f, log_q_test.exp(), q, alpha=alpha).backward()
+    p = f / (f / q).mean()
+    w = p / q_test
+    if alpha == 0.0:
+        expected = -(q_test / q) * w.log()
+    else:
+        expected = -(q_test / q) * (w**alpha - 1) / alpha
+    torch.testing.assert_close(log_q_test.grad, expected / len(f))
+
+
+@pytest.mark.parametrize("alpha", [0.5, 1.0, 2.0, 3.0])
+def test_alpha_divergence_gradient_vanishes_for_perfect_density(alpha):
+    f, _ = samples()
+    q = (f / 1.5).requires_grad_()
+    alpha_divergence(f, q, q.detach(), alpha=alpha).backward()
+    torch.testing.assert_close(q.grad, torch.zeros_like(q), atol=1e-12, rtol=0)

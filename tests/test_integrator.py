@@ -4,14 +4,17 @@ import io
 import math
 import os
 import signal
+from functools import partial
 
 import pytest
 import torch
 
 from madnis.integrator import ChannelGrouping, Integrand, Integrator, SampleBatch
 from madnis.integrator.losses import (
+    alpha_divergence,
     kl_divergence,
     kl_divergence_softclip,
+    renyi_divergence,
     rkl_divergence,
     stratified_variance,
     variance,
@@ -76,8 +79,13 @@ def assert_weights_unbiased(weights: torch.Tensor, expected: float):
         rkl_divergence,
         variance,
         stratified_variance,
+        renyi_divergence,
+        partial(renyi_divergence, alpha=4.0),
+        alpha_divergence,
+        partial(alpha_divergence, alpha=3.0),
     ],
-    ids=lambda loss: loss.__name__,
+    ids=lambda loss: getattr(loss, "__name__", None)
+    or f"{loss.func.__name__}_alpha{loss.keywords['alpha']}",
 )
 def test_single_channel_training(loss):
     """training reduces the variance, and integration results are unbiased"""
