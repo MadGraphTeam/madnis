@@ -170,11 +170,13 @@ class Flow(nn.Module, Distribution):
                 channels of a channel group. It is applied to channel index tensors and integers,
                 but not to lists of channel sizes. If None, the channel indices are used directly.
             mapping: Specifies a single mapping function or a list of mapping functions (one per
-                channel) that are applied to the input before it enters the flow (forward
-                direction) or after drawing samples using the flow (inverse direction). The
-                arguments of the function are the input data and a boolean whether the
-                transformation is inverted. It must return the transformed value and the logarithm
-                of the Jacobian determinant of the transformation.
+                channel) between the output of the flow and the integration variables. The
+                arguments of the function are the input data and a boolean. It is ``False`` after
+                drawing samples using the flow, to map them to the integration variables, and
+                ``True`` to map the integration variables to the input of the flow. The function
+                must return the transformed value and the logarithm of the Jacobian determinant of
+                this transformation. If a single mapping is a ``nn.Module``, its parameters are
+                trained together with the flow.
             bins: number of RQ spline bins
             spline_bounds: If uniform_latent=False, the splines are defined on the interval
                 [-spline_bounds, spline_bounds].
@@ -288,7 +290,8 @@ class Flow(nn.Module, Distribution):
 
         Args:
             x: input data, shape (n, dims_in)
-            inverse: if True, use inverted mapping (i.e. the sampling direction)
+            inverse: if False, map samples from the flow to the integration variables (i.e. the
+                sampling direction). If True, map them back to the input of the flow
             channel: list of number of samples per channel, channel index, or None for no channels
                 or equally sized channels
         Returns:
@@ -361,6 +364,10 @@ class Flow(nn.Module, Distribution):
             jac = 0.0
         else:
             x, jac = self._apply_mappings(x, True, channel)
+            # The coupling blocks modify x and jac in-place. If the mapping is trainable, its
+            # outputs can be needed to compute the gradients.
+            if self.mapping is not None:
+                x, jac = x.clone(), jac.clone()
 
         if self.channels is None:
             channel_args = ()
