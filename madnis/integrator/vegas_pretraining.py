@@ -1,5 +1,6 @@
 import math
 import signal
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -328,7 +329,9 @@ class VegasPreTraining:
 
     def initialize_integrator(self):
         """
-        Initializes the flows in the integrator object using the trained VEGAS grid
+        Initializes the flows in the integrator object using the trained VEGAS grid. If the flow
+        has a mapping with the attribute ``elementwise = True``, like the ``EndpointMap``, it is
+        taken into account.
         """
         grids = self.grids.grid.to(
             device=self.integrator.dummy.device, dtype=self.integrator.dummy.dtype
@@ -341,9 +344,25 @@ class VegasPreTraining:
                 grids = grids[..., disc_dims:, :]
             else:
                 grids = grids[..., :-disc_dims, :]
-            self.integrator.flow.continuous_flow.init_with_grid(grids)
+            flow = self.integrator.flow.continuous_flow
         else:
-            self.integrator.flow.init_with_grid(grids)
+            flow = self.integrator.flow
+        mapping = getattr(flow, "mapping", None)
+        if getattr(mapping, "elementwise", False):
+            # Monotonous transformations of the individual variables do not change the probability
+            # of the bins, so we can apply them to the bin edges
+            with torch.no_grad():
+                edges = grids.movedim(-2, -1)
+                edges = mapping(edges.reshape(-1, edges.shape[-1]), True)[0].reshape(
+                    edges.shape
+                )
+            grids = edges.movedim(-1, -2)
+        elif mapping is not None:
+            warnings.warn(
+                "The VEGAS grid does not take the mapping of the flow into account, so the "
+                "initialized flow does not reproduce the grid."
+            )
+        flow.init_with_grid(grids)
 
     def sample(
         self,

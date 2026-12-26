@@ -24,6 +24,14 @@ from .metrics import (
     unweighting_metrics,
 )
 from .monitoring import StatusPrinter, StepTiming, TrainingStatistics
+from .singularities import (
+    Singularity,
+    find_singularities,
+    implicit_center,
+    point_integrand,
+    refine_center,
+    surfaces_integrand,
+)
 from .vegas_pretraining import VegasPreTraining
 
 __all__ = [
@@ -52,4 +60,10 @@ __all__ = [
     "IntegrationMetrics",
     "integration_metrics",
     "VegasPreTraining",
+    "Singularity",
+    "find_singularities",
+    "implicit_center",
+    "refine_center",
+    "surfaces_integrand",
+    "point_integrand",
 ]

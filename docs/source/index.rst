@@ -10,6 +10,7 @@ You can find instructions on how to install and use MadNIS on the following page
 * :doc:`multi-channel`
 * :doc:`integration-settings`
 * :doc:`flows`
+* :doc:`singularities`
 
 The following pages contain a detailed reference of all the classes and methods in the madnis
 package:
@@ -48,6 +49,7 @@ If you use this code or parts of it, please cite:
    multi-channel
    integration-settings
    flows
+   singularities
 
 .. toctree::
    :maxdepth: 1

@@ -145,4 +145,4 @@ argument has to be given when the methods :py:meth:`sample <madnis.nn.Flow.sampl
 :py:meth:`transform <madnis.nn.Flow.transform>` are called. Lastly, the ``mapping`` argument
 allows to add an additional transformation (or one tranformation per channel in the
 multi-channel case). For example, this can be used to add preprocessing steps as part of the
-normalizing flow.
+normalizing flow, or to describe integrable singularities, see :doc:`singularities`.

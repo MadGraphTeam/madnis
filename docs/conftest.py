@@ -30,6 +30,7 @@ def teardown(namespace):
     import matplotlib.pyplot as plt
 
     plt.close("all")
+    torch.set_default_dtype(torch.float32)
     os.chdir(namespace["_old_cwd"])
     namespace["_tmpdir"].cleanup()
 

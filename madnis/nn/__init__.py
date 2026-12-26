@@ -9,6 +9,7 @@ from .flow import Distribution, Flow
 from .masked_mlp import MaskedMLP
 from .mixed_flow import MixedFlow
 from .mlp import MLP, StackedMLP
+from .singular_maps import EndpointMap, SingularityMap
 from .splines import rational_quadratic_spline, unconstrained_rational_quadratic_spline
 
 __all__ = [
@@ -22,4 +23,6 @@ __all__ = [
     "DiscreteMADE",
     "DiscreteTransformer",
     "MixedFlow",
+    "EndpointMap",
+    "SingularityMap",
 ]
