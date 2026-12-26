@@ -298,6 +298,44 @@ def test_vegas_initialization(multichannel):
     torch.testing.assert_close(fraction, torch.full((16,), 1 / 16), rtol=0.1, atol=0)
 
 
+def test_channel_wise_endpoint_maps():
+    """every channel has its own singularity, and the trained exponents follow it"""
+    exponents = torch.tensor([0.0, 0.8])
+
+    def function(x, c):
+        a = exponents[c]
+        return (1 - a) * x[:, 0] ** -a, torch.full((len(x), 2), 0.5)
+
+    integrand = Integrand(
+        function, input_dim=2, channel_count=2, has_channel_weight_prior=True
+    )
+    integrator = Integrator(
+        integrand,
+        flow_kwargs={"mapping": [EndpointMap(2, 0.5) for _ in range(2)], "bins": 16},
+        # the channels have different integrands, so their weights must be fixed
+        train_channel_weights=False,
+    )
+    vegas = VegasPreTraining(integrator, bins=16)
+    vegas.train([20000] * 5)
+    vegas.initialize_integrator()
+    with torch.no_grad():
+        for channel in range(2):
+            x = integrator.flow.sample(100000, channel=channel)
+            fraction = torch.histogram(
+                x[:, 0], vegas.grids.grid[channel, 0]
+            ).hist / len(x)
+            torch.testing.assert_close(
+                fraction, torch.full((16,), 1 / 16), rtol=0.1, atol=0
+            )
+    integrator.train(200)
+    regular, singular = [
+        mapping.exponents()[0, 0].item() for mapping in integrator.flow.mapping
+    ]
+    assert regular < 0.6 < singular
+    metrics = integrator.integration_metrics(10000)
+    assert abs(metrics.integral - 1) < 5 * metrics.error
+
+
 def test_vegas_initialization_warning():
     integrator = Integrator(
         lambda x: x[:, 0], dims=2, flow_kwargs={"mapping": lambda x, inverse: (x, 0.0)}

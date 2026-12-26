@@ -40,6 +40,10 @@ The mapping can be combined with
 :py:class:`VegasPreTraining <madnis.integrator.VegasPreTraining>`. The VEGAS grid is then converted
 to the variables in front of the mapping when the flow is initialized.
 
+In a multi-channel integration, the channels can have different singularities. A list with one
+mapping per channel, ``{"mapping": [EndpointMap(dims=3) for _ in range(channel_count)]}``, gives every
+channel its own exponents.
+
 Finding singularities
 ---------------------
 

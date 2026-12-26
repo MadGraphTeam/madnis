@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
+import torch.nn as nn
 
 from .integrator import Integrator, SampleBatch
 from .metrics import (
@@ -348,14 +349,19 @@ class VegasPreTraining:
         else:
             flow = self.integrator.flow
         mapping = getattr(flow, "mapping", None)
-        if getattr(mapping, "elementwise", False):
+        channel_wise = isinstance(mapping, (list, nn.ModuleList))
+        mappings = list(mapping) if channel_wise else [mapping]
+        if all(getattr(m, "elementwise", False) for m in mappings):
             # Monotonous transformations of the individual variables do not change the probability
             # of the bins, so we can apply them to the bin edges
             with torch.no_grad():
                 edges = grids.movedim(-2, -1)
-                edges = mapping(edges.reshape(-1, edges.shape[-1]), True)[0].reshape(
-                    edges.shape
-                )
+                edges = torch.cat(
+                    [
+                        m(e.reshape(-1, e.shape[-1]), True)[0]
+                        for m, e in zip(mappings, edges if channel_wise else [edges])
+                    ]
+                ).reshape(edges.shape)
             grids = edges.movedim(-1, -2)
         elif mapping is not None:
             warnings.warn(

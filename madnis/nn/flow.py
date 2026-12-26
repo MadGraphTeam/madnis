@@ -175,8 +175,8 @@ class Flow(nn.Module, Distribution):
                 drawing samples using the flow, to map them to the integration variables, and
                 ``True`` to map the integration variables to the input of the flow. The function
                 must return the transformed value and the logarithm of the Jacobian determinant of
-                this transformation. If a single mapping is a ``nn.Module``, its parameters are
-                trained together with the flow.
+                this transformation. If the mapping is a ``nn.Module`` or a list of modules, the
+                parameters are trained together with the flow.
             bins: number of RQ spline bins
             spline_bounds: If uniform_latent=False, the splines are defined on the interval
                 [-spline_bounds, spline_bounds].
@@ -192,6 +192,9 @@ class Flow(nn.Module, Distribution):
         self.channel_remap_function = channel_remap_function
         self.bins = bins
         self.uniform_latent = uniform_latent
+        if isinstance(mapping, list) and all(isinstance(m, nn.Module) for m in mapping):
+            # register the parameters of the mappings
+            mapping = nn.ModuleList(mapping)
         self.mapping = mapping
         self.min_bin_width = min_bin_width
         self.min_bin_height = min_bin_height
@@ -301,7 +304,7 @@ class Flow(nn.Module, Distribution):
         if self.mapping is None:
             return x, 0.0
 
-        if not isinstance(self.mapping, list):
+        if not isinstance(self.mapping, (list, nn.ModuleList)):
             return self.mapping(x, inverse)
 
         if isinstance(channel, int):
