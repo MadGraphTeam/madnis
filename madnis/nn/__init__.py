@@ -5,6 +5,7 @@ architectures necessary for (multi-channel) neural importance sampling.
 
 from .discrete_made import DiscreteMADE
 from .discrete_transformer import DiscreteTransformer
+from .equivariant import EquivariantFlow
 from .flow import Distribution, Flow
 from .masked_mlp import MaskedMLP
 from .mixed_flow import MixedFlow
@@ -17,6 +18,7 @@ __all__ = [
     "MLP",
     "StackedMLP",
     "Flow",
+    "EquivariantFlow",
     "Distribution",
     "MaskedMLP",
     "DiscreteMADE",

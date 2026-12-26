@@ -258,6 +258,7 @@ class Integrator(nn.Module):
         dtype: torch.dtype | None = None,
         rescale_dropped_zeros: bool = True,
         buffer_unweighting_quantile: float | None = None,
+        buffer_weight_limit: float | None = None,
         grad_clip_threshold: float | None = None,
         invalid_integrand: Literal["raise", "zero"] = "raise",
         detailed_timing: bool = False,
@@ -350,6 +351,11 @@ class Integrator(nn.Module):
                 maximum weight. The sampling probabilities of the stored samples are multiplied by
                 their acceptance probability and the channel-wise ratio of total to accepted
                 samples, such that buffered training remains unbiased. MadGraph7 uses 0.95.
+            buffer_weight_limit: If not None, the batches for buffered training are drawn from
+                the buffer with a probability proportional to the weights of the samples, which
+                gives batches of unweighted events. Every stored batch counts with its effective
+                number of events, and weights above ``buffer_weight_limit`` times their mean are
+                reduced to this value. Only supported for single-channel integrals.
             grad_clip_threshold: If not None or zero, the gradients are rescaled before every
                 optimization step such that their global norm does not exceed
                 ``grad_clip_threshold * sqrt(n)``, where n is the number of trained parameters.
@@ -545,6 +551,13 @@ class Integrator(nn.Module):
 
         self.minimum_buffer_size = minimum_buffer_size
         self.buffer_unweighting_quantile = buffer_unweighting_quantile
+        self.buffer_weight_limit = buffer_weight_limit
+        self._cumulative_weights: torch.Tensor | None = None
+        self._weight_moments: torch.Tensor | None = None
+        if buffer_weight_limit is not None and self.multichannel:
+            raise NotImplementedError(
+                "buffer_weight_limit only supported for single-channel integration"
+            )
         self.buffered_steps = buffered_steps
         self.max_stored_channel_weights = (
             None
@@ -1084,6 +1097,8 @@ class Integrator(nn.Module):
             samples = self._unweight_for_buffer(samples)
             if samples.x.shape[0] == 0:
                 return
+        if self.buffer_weight_limit is not None:
+            samples = self._limit_buffer_weights(samples)
         if self._record is not None:
             self._record.buffer_stored = samples.x.shape[0]
 
@@ -1225,6 +1240,72 @@ class Integrator(nn.Module):
         unweighted = samples.map(lambda t: t[accepted])
         unweighted.q_sample = q_rescaled[accepted]
         return unweighted
+
+    def _limit_buffer_weights(self, samples: SampleBatch) -> SampleBatch:
+        """
+        Changes the sampling probabilities of a batch before it is stored in the buffer, such that
+        the weights computed from them are limited to ``buffer_weight_limit`` times their mean and
+        add up to the effective number of events on average.
+
+        Args:
+            samples: batch of samples
+        Returns:
+            batch with new sampling probabilities
+        """
+        func_vals = samples.func_vals.abs()
+        weights = (func_vals / samples.q_sample).double()
+        # The moments are averaged over the last batches. With the ones of a single batch, rare
+        # samples with a large weight would reduce the weight of their own batch.
+        moments = torch.stack((weights.mean(), weights.square().mean()))
+        if self._weight_moments is None:
+            self._weight_moments = moments
+        else:
+            self._weight_moments = 0.8 * self._weight_moments + 0.2 * moments
+        mean, square = self._weight_moments
+        if mean == 0:
+            return samples
+        weights = weights.clip(max=self.buffer_weight_limit * mean) * mean / square
+        limited = samples.map(lambda t: t)
+        limited.q_sample = torch.where(
+            weights > 0, func_vals / weights.clip(min=1e-300), samples.q_sample
+        ).to(samples.q_sample.dtype)
+        self._cumulative_weights = None
+        return limited
+
+    def _sample_weighted_buffer(self) -> SampleBatch:
+        """
+        Draws a batch from the buffer with probabilities proportional to the weights, and sets the
+        sampling probabilities such that all samples have the same weight.
+
+        Returns:
+            batch of unweighted samples
+        """
+        size = self.buffer.size
+        fields = [
+            None if field is None else field[0, :size]
+            for field in self.buffer._buffer_fields()
+        ]
+        if self._cumulative_weights is None:
+            samples = SampleBatch(*fields)
+            weights = (samples.func_vals.abs() / samples.q_sample).double()
+            self._cumulative_weights = torch.cumsum(weights, dim=0)
+        total = self._cumulative_weights[-1]
+        random = torch.rand((min(self.batch_size, size),), device=total.device) * total
+        indices = torch.searchsorted(self._cumulative_weights, random).clip(
+            max=size - 1
+        )
+        batch = SampleBatch(*(None if f is None else f[indices] for f in fields))
+        batch.q_sample = batch.func_vals.abs()
+        return batch
+
+    def _refresh(self, samples: SampleBatch) -> SampleBatch:
+        """
+        Replaces auxiliary variables of buffered samples by new random numbers, for flows that
+        have them. The integrand does not depend on them, so the weights stay correct.
+        """
+        if hasattr(self.flow, "refresh"):
+            samples.x = self.flow.refresh(samples.x)
+        return samples
 
     def _batch_channels(self, samples: SampleBatch) -> torch.Tensor:
         """
@@ -1559,8 +1640,15 @@ class Integrator(nn.Module):
                 self.batch_size, self.uniform_channel_ratio, train=True
             )
             self._record.collect_weights = True
-            loss, means, variances, counts = self._optimization_step(samples)
-            self._store_samples(samples)
+            if self.buffer_weight_limit is None:
+                loss, means, variances, counts = self._optimization_step(samples)
+                self._store_samples(samples)
+            else:
+                # all steps use unweighted batches, the new samples only enter the buffer
+                self._store_samples(samples)
+                _, means, variances, counts = self._compute_integral(samples)
+                batch = self._refresh(self._sample_weighted_buffer())
+                loss, _, _, _ = self._optimization_step(batch)
             self.integration_history.store(means[None], variances[None], counts[None])
             online_metrics = (means, variances, counts)
 
@@ -1568,7 +1656,11 @@ class Integrator(nn.Module):
                 self.step_type_count += 1
         else:
             buffered = True
-            samples = SampleBatch(*self.buffer.sample(self._buffered_counts()))
+            if self.buffer_weight_limit is None:
+                samples = SampleBatch(*self.buffer.sample(self._buffered_counts()))
+            else:
+                samples = self._sample_weighted_buffer()
+            samples = self._refresh(samples)
             loss, _, _, _ = self._optimization_step(samples)
             online_metrics = None
             self.step_type_count = (self.step_type_count + 1) % (

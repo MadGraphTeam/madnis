@@ -107,6 +107,91 @@ class Distribution(Protocol):
         return self.log_prob(x, c, channel).exp()
 
 
+def spline_parameters_from_grid(
+    grid: torch.Tensor,
+    bins: int,
+    min_bin_width: float = 1e-3,
+    min_bin_height: float = 1e-3,
+    min_bin_derivative: float = 1e-3,
+) -> torch.Tensor:
+    """
+    Computes the unnormalized parameters of RQ splines that reproduce a VEGAS grid, using the bin
+    reduction algorithm described in [2311.01548].
+
+    Args:
+        grid: edges of the VEGAS grid bins with shape (..., vegas_bins+1)
+        bins: number of RQ spline bins, smaller than the number of VEGAS bins
+        min_bin_width: minimal width of the spline bins
+        min_bin_height: minimal height of the spline bins
+        min_bin_derivative: minimal derivative at the spline bin edges
+    Returns:
+        unnormalized widths, heights and derivatives, shape (..., 3*bins+1)
+    """
+    # Initialize width, heights and derivatives from VEGAS grid
+    w = grid.diff(dim=-1)
+    h = grid.new_full(w.shape, 1 / w.shape[-1])
+    d = (
+        torch.cat((w[..., :1], (w[..., :-1] + w[..., 1:]) / 2, w[..., -1:]), dim=-1)
+        * w.shape[-1]
+    )
+
+    # Run bin reduction algorithm
+    while w.shape[-1] > bins:
+        mask = (w[..., :-1] + w[..., 1:] < 2 / bins) & (
+            h[..., :-1] + h[..., 1:] < 2 / bins
+        )
+        mask = mask | ~torch.any(mask, dim=-1, keepdim=True)
+        diff = torch.abs(
+            w[..., 1:] / h[..., 1:] - w[..., :-1] / h[..., :-1],
+        ) + 1e9 * (~mask)
+        mindiff = torch.argmin(diff, dim=-1, keepdim=True)
+        delete_mask = torch.ones(w.shape, dtype=torch.bool, device=w.device).scatter_(
+            -1, mindiff, 0
+        )
+        next_shape = (*w.shape[:-1], w.shape[-1] - 1)
+        w_col = w.gather(-1, mindiff)
+        h_col = h.gather(-1, mindiff)
+        w = w[delete_mask].reshape(next_shape)
+        w.scatter_add_(-1, mindiff, w_col)
+        h = h[delete_mask].reshape(next_shape)
+        h.scatter_add_(-1, mindiff, h_col)
+        d = torch.cat((d[..., :1], d[..., 1:][delete_mask].reshape(next_shape)), dim=-1)
+
+    # Invert softmax and softplus functions applied to subnet outputs.
+    # Bins narrower than min_bin_width (or lower than min_bin_height) cannot be represented
+    # by the spline. Without clipping, the logarithm of a negative number gives NaN.
+    if torch.any(w <= min_bin_width):
+        warnings.warn(
+            "VEGAS grid has bins narrower than min_bin_width. They are widened to "
+            "min_bin_width. Consider a smaller min_bin_width."
+        )
+    w_unnorm = torch.log(
+        torch.clip(w - min_bin_width, min=1e-3 * min_bin_width)
+        / (1 - bins * min_bin_width)
+    )
+    w_unnorm -= torch.mean(w_unnorm, dim=-1, keepdim=True)
+    h_unnorm = torch.log(
+        torch.clip(h - min_bin_height, min=1e-3 * min_bin_height)
+        / (1 - bins * min_bin_height)
+    )
+    h_unnorm -= torch.mean(h_unnorm, dim=-1, keepdim=True)
+    # Inverse softplus log(exp(y) - 1). For narrow VEGAS bins, d is small and y is large,
+    # so exp(y) overflows (y > 88.7 in float32) and the bias becomes inf. For y > 20,
+    # log(exp(y) - 1) = y up to corrections of order exp(-y).
+    y = (min_bin_derivative + math.log(2)) / d - min_bin_derivative
+    d_unnorm = torch.where(
+        y > 20.0,
+        y,
+        torch.log(
+            torch.clip(
+                torch.expm1(torch.clamp(y, max=20.0)),
+                min=min_bin_derivative * 1e-5,
+            )
+        ),
+    )
+    return torch.cat((w_unnorm, h_unnorm, d_unnorm), dim=-1)
+
+
 class Flow(nn.Module, Distribution):
     """
     Coupling-block based normalizing flow (1605.08803) using rational quadratic spline
@@ -566,71 +651,13 @@ class Flow(nn.Module, Distribution):
             grid: edges of the VEGAS grid bins with shape (dims_in, vegas_bins+1) for single-channel
                 flows or (channels, dims_in, vegas_bins+1) for multi-channel flows
         """
-        # Initialize width, heights and derivatives from VEGAS grid
-        w = grid.diff(dim=-1)
-        h = grid.new_full(w.shape, 1 / w.shape[-1])
-        d = (
-            torch.cat((w[..., :1], (w[..., :-1] + w[..., 1:]) / 2, w[..., -1:]), dim=-1)
-            * w.shape[-1]
+        rqs_grid = spline_parameters_from_grid(
+            grid,
+            self.bins,
+            self.min_bin_width,
+            self.min_bin_height,
+            self.min_bin_derivative,
         )
-
-        # Run bin reduction algorithm
-        while w.shape[-1] > self.bins:
-            mask = (w[..., :-1] + w[..., 1:] < 2 / self.bins) & (
-                h[..., :-1] + h[..., 1:] < 2 / self.bins
-            )
-            mask = mask | ~torch.any(mask, dim=-1, keepdim=True)
-            diff = torch.abs(
-                w[..., 1:] / h[..., 1:] - w[..., :-1] / h[..., :-1],
-            ) + 1e9 * (~mask)
-            mindiff = torch.argmin(diff, dim=-1, keepdim=True)
-            delete_mask = torch.ones(
-                w.shape, dtype=torch.bool, device=w.device
-            ).scatter_(-1, mindiff, 0)
-            next_shape = (*w.shape[:-1], w.shape[-1] - 1)
-            w_col = w.gather(-1, mindiff)
-            h_col = h.gather(-1, mindiff)
-            w = w[delete_mask].reshape(next_shape)
-            w.scatter_add_(-1, mindiff, w_col)
-            h = h[delete_mask].reshape(next_shape)
-            h.scatter_add_(-1, mindiff, h_col)
-            d = torch.cat(
-                (d[..., :1], d[..., 1:][delete_mask].reshape(next_shape)), dim=-1
-            )
-
-        # Invert softmax and softplus functions applied to subnet outputs.
-        # Bins narrower than min_bin_width (or lower than min_bin_height) cannot be represented
-        # by the spline. Without clipping, the logarithm of a negative number gives NaN.
-        if torch.any(w <= self.min_bin_width):
-            warnings.warn(
-                "VEGAS grid has bins narrower than min_bin_width. They are widened to "
-                "min_bin_width. Consider a smaller min_bin_width."
-            )
-        w_unnorm = torch.log(
-            torch.clip(w - self.min_bin_width, min=1e-3 * self.min_bin_width)
-            / (1 - self.bins * self.min_bin_width)
-        )
-        w_unnorm -= torch.mean(w_unnorm, dim=-1, keepdim=True)
-        h_unnorm = torch.log(
-            torch.clip(h - self.min_bin_height, min=1e-3 * self.min_bin_height)
-            / (1 - self.bins * self.min_bin_height)
-        )
-        h_unnorm -= torch.mean(h_unnorm, dim=-1, keepdim=True)
-        # Inverse softplus log(exp(y) - 1). For narrow VEGAS bins, d is small and y is large,
-        # so exp(y) overflows (y > 88.7 in float32) and the bias becomes inf. For y > 20,
-        # log(exp(y) - 1) = y up to corrections of order exp(-y).
-        y = (self.min_bin_derivative + math.log(2)) / d - self.min_bin_derivative
-        d_unnorm = torch.where(
-            y > 20.0,
-            y,
-            torch.log(
-                torch.clip(
-                    torch.expm1(torch.clamp(y, max=20.0)),
-                    min=self.min_bin_derivative * 1e-5,
-                )
-            ),
-        )
-        rqs_grid = torch.cat((w_unnorm, h_unnorm, d_unnorm), dim=-1)
 
         # Initialize weights and biases of the last layer of the subnets such that every
         # dimension is mapped exactly once, by the first block that transforms it. For the
