@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from madnis.integrator import Integrator
-from madnis.nn import EquivariantFlow
+from madnis.nn import EquivariantFlow, PairMap
 from madnis.nn.equivariant import cube_to_normal
 
 KINDS = [(a, b) for a in ("affine", "spline") for b in ("operators", "network")]
@@ -146,3 +146,80 @@ def test_refresh_keeps_variables():
     assert torch.equal(new[:, :10], x[:, :10]) and not torch.equal(
         new[:, 10:], x[:, 10:]
     )
+
+
+def make_pair_map(particles, size=0.3):
+    pair_map = PairMap(particles, rapidity_scale=1.8)
+    with torch.no_grad():
+        for p in pair_map.parameters():
+            p.add_(size * torch.randn_like(p))
+    return pair_map
+
+
+@pytest.mark.parametrize("particles", [2, 3, 4])
+def test_pair_map_inverse_and_jacobian(particles):
+    pair_map = make_pair_map(particles)
+    g = torch.randn(300, particles, 3)
+    out, jac = pair_map(g)
+    back, inverse_jac = pair_map(out, inverse=True)
+    assert torch.allclose(back, g, atol=1e-8)
+    assert torch.allclose(jac, -inverse_jac, atol=1e-6)
+    for i in range(3):
+        matrix = torch.autograd.functional.jacobian(
+            lambda x: pair_map(x.reshape(1, particles, 3))[0].flatten(), g[i].flatten()
+        )
+        normal = (g[i].square().sum() - out[i].square().sum()) / 2
+        assert torch.allclose(torch.linalg.slogdet(matrix)[1] + normal, jac[i])
+
+
+def test_pair_map_spreads_close_particles():
+    pair_map = PairMap(2)
+    phi = torch.tensor([[0.0, 0.6], [0.0, 2.0]])
+    g = torch.stack((phi.cos(), phi.sin(), torch.zeros(2, 2)), dim=-1)
+    out, jac = pair_map(g)
+    new = torch.atan2(out[..., 1], out[..., 0]).diff(dim=1)[:, 0]
+    assert new[0] > 0.8 and 2.0 < new[1] < 2.3
+    # the collinear region gets a larger part of the latent space
+    assert jac[0] > 0.5 and jac[1] < 0
+
+
+@pytest.mark.parametrize("symmetry", ["permutation", "rotation", "reflection"])
+def test_flow_with_pair_map(symmetry):
+    flow = EquivariantFlow(3, blocks=2, pair_map=make_pair_map(3))
+    with torch.no_grad():
+        for p in flow.subnets.parameters():
+            p.add_(0.01 * torch.randn_like(p))
+    x = 0.01 + 0.98 * torch.rand(200, flow.dims_in)
+    z, jac = flow.transform(x)
+    back, inverse_jac = flow.transform(z, inverse=True)
+    assert torch.allclose(back, x, atol=1e-6)
+    assert torch.allclose(jac, -inverse_jac, atol=1e-5)
+    assert torch.allclose(flow.log_prob(moved(x, 3, symmetry)), jac, atol=1e-8)
+
+
+def test_pair_map_for_other_number_of_particles():
+    three, four = [PairMap(n, max_particles=4) for n in (3, 4)]
+    with torch.no_grad():
+        three.coefficients.add_(torch.randn_like(three.coefficients))
+    four.load_state_dict(three.state_dict())
+    # a fourth particle that is far away does not change the map
+    g = torch.randn(100, 3, 3)
+    far = torch.cat((g, torch.tensor([1.0, 0.0, 30.0]).expand(100, 1, 3)), dim=1)
+    assert torch.allclose(three(g)[0], four(far)[0][:, :3])
+
+
+def test_pair_map_single_precision():
+    pair_map = PairMap(3, rapidity_scale=1.8)
+    g = torch.randn(1000, 3, 3)
+    exact, exact_jac = pair_map(g, inverse=True)
+    pair_map = pair_map.float()
+    out, jac = pair_map(g.float(), inverse=True)
+    assert out.dtype == torch.float32 and pair_map.coefficients.dtype == torch.float32
+    assert (out - exact).abs().max() < 1e-4 and (jac - exact_jac).abs().max() < 1e-3
+
+
+def test_pair_map_limits():
+    with pytest.raises(ValueError):
+        PairMap(4, max_particles=3)
+    with pytest.raises(ValueError):
+        EquivariantFlow(3, pair_map=PairMap(4))

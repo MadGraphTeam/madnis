@@ -10,6 +10,7 @@ from .flow import Distribution, Flow
 from .masked_mlp import MaskedMLP
 from .mixed_flow import MixedFlow
 from .mlp import MLP, StackedMLP
+from .pairs import PairMap
 from .splines import rational_quadratic_spline, unconstrained_rational_quadratic_spline
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "StackedMLP",
     "Flow",
     "EquivariantFlow",
+    "PairMap",
     "Distribution",
     "MaskedMLP",
     "DiscreteMADE",

@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from .flow import Distribution, spline_parameters_from_grid
 from .mlp import MLP
+from .pairs import PairMap
 from .splines import rational_quadratic_spline
 
 
@@ -271,6 +272,7 @@ class EquivariantFlow(nn.Module, Distribution):
         bins: int = 10,
         max_scale: float = 1.5,
         mixing: float = 0.0,
+        pair_map: PairMap | None = None,
         min_bin_width: float = 1e-3,
         min_bin_height: float = 1e-3,
         min_bin_derivative: float = 1e-3,
@@ -294,6 +296,10 @@ class EquivariantFlow(nn.Module, Distribution):
             bins: number of RQ spline bins
             max_scale: upper limit for the scales of affine blocks
             mixing: angle of a fixed rotation that mixes every variable with its partner
+            pair_map: map that spreads the collinear enhancement for all pairs of particles. It
+                is the last step from the latent space to the data and trained with the flow. The
+                coupling blocks cannot learn this enhancement, because a particle only sees the
+                partners of the other particles.
             min_bin_width: minimal width of the spline bins
             min_bin_height: minimal height of the spline bins
             min_bin_derivative: minimal derivative at the spline bin edges
@@ -304,7 +310,9 @@ class EquivariantFlow(nn.Module, Distribution):
         self.transform_type, self.max_scale, self.bins = transform, max_scale, bins
         if transform not in ("affine", "spline"):
             raise ValueError(f"Unknown transform {transform}")
-        self.mixing = mixing
+        if pair_map is not None and pair_map.particles != particles:
+            raise ValueError("The pair map has a different number of particles")
+        self.mixing, self.pair_map = mixing, pair_map
         self.limits = min_bin_width, min_bin_height, min_bin_derivative
         # affine steps: a scale for the vector, a shift and a scale for the scalar
         # spline steps: splines for the length of the vector and for the scalar
@@ -350,6 +358,13 @@ class EquivariantFlow(nn.Module, Distribution):
         """Splines for the radius and the scalar of the particles and for the other variables"""
         parameters = torch.cat((self._particle_marginals(), self.marginal[3:]))
         return self._spline(x, parameters.expand(len(x), -1, -1), inverse)
+
+    def _pair_step(self, x: torch.Tensor, inverse: bool):
+        """Map for the distances of all pairs of particles"""
+        g, s = _halve(cube_to_normal(x, self.particles), self.particles)
+        g, jac = self.pair_map(g, inverse)
+        x = torch.cat((g.flatten(1), s), dim=1)
+        return normal_to_cube(x, self.particles), jac
 
     def _spline_step(self, x: torch.Tensor, conditions: tuple, inverse: bool):
         """Splines for the length of the vectors and for the scalars, all on the unit interval"""
@@ -408,8 +423,10 @@ class EquivariantFlow(nn.Module, Distribution):
             raise NotImplementedError("EquivariantFlow has no conditions or channels")
         halves, jac = list(x.chunk(2, dim=1)), 0.0
         if not inverse:
-            halves[0], jac = self._marginal_step(halves[0], False)
-            jac = jac.sum(1)
+            if self.pair_map is not None:
+                halves[0], jac = self._pair_step(halves[0], False)
+            halves[0], first_jac = self._marginal_step(halves[0], False)
+            jac = jac + first_jac.sum(1)
         halves = [cube_to_normal(h, self.particles) for h in halves]
         order = range(len(self.subnets))
         for k in reversed(order) if inverse else order:
@@ -426,6 +443,9 @@ class EquivariantFlow(nn.Module, Distribution):
         if inverse:
             halves[0], last_jac = self._marginal_step(halves[0], True)
             jac = jac + last_jac.sum(1)
+            if self.pair_map is not None:
+                halves[0], last_jac = self._pair_step(halves[0], True)
+                jac = jac + last_jac
         return torch.cat(halves, dim=1), jac
 
     def log_prob(self, x, c=None, channel=None) -> torch.Tensor:
