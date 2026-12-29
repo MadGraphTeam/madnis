@@ -6,8 +6,9 @@ import torch.nn as nn
 from torch._dynamo.utils import counters
 
 import madnis.nn.compile
-from madnis.nn import Flow
+from madnis.nn import Flow, StackedMLP
 from madnis.nn.compile import _compiled
+from madnis.nn.mlp import optimal_chunk_size, split_into_chunks
 
 CHANNELS = 5
 DIMS_C = 2
@@ -112,8 +113,63 @@ def test_no_recompilation(name, fast_compile):
 def test_recompile_limit(fast_compile, monkeypatch):
     # many different flows in one process can reach the limit. The results have to stay correct
     monkeypatch.setattr(madnis.nn.compile, "RECOMPILE_LIMIT", 2)
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 2)
     fast_compile()
-    for channels in range(CHANNELS, CHANNELS + 3):
-        flow, compiled = make_flows(channels=channels)
+    with torch._dynamo.config.patch(cache_size_limit=2):
+        for channels in range(CHANNELS, CHANNELS + 3):
+            flow, compiled = make_flows(channels=channels)
+            assert_same(flow, compiled, CHANNEL_SIZES[0], 0)
+
+
+def test_older_torch_version(fast_compile, monkeypatch):
+    # older versions do not have the argument recompile_limit
+    fast_compile()
+    compile_new = torch.compile
+
+    def compile_old(func, **kwargs):
+        if "recompile_limit" in kwargs:
+            raise TypeError("unexpected keyword argument")
+        return compile_new(func, **kwargs)
+
+    monkeypatch.setattr(torch, "compile", compile_old)
+    config = torch._dynamo.config
+    with config.patch(cache_size_limit=8):
+        flow, compiled = make_flows(channels=CHANNELS)
         assert_same(flow, compiled, CHANNEL_SIZES[0], 0)
+        assert config.cache_size_limit == madnis.nn.compile.RECOMPILE_LIMIT
+
+
+@pytest.mark.parametrize("sizes", CHANNEL_SIZES)
+@pytest.mark.parametrize("chunk_size", [1, 8, 1024])
+def test_chunk_size(sizes, chunk_size):
+    # the result does not depend on the chunk size
+    flow, _ = make_flows(channels=CHANNELS)
+    flow_chunks, _ = make_flows(channels=CHANNELS, chunk_size=chunk_size)
+    assert_same(flow, flow_chunks, sizes, 0)
+
+
+@pytest.mark.parametrize("sizes", CHANNEL_SIZES)
+def test_stacked_mlp_chunks(sizes):
+    subnet = StackedMLP(3, 4, CHANNELS, layers=3, units=8).double()
+    with torch.no_grad():
+        subnet.weights[-1].normal_()
+    x = torch.randn(sum(sizes), 3, dtype=torch.float64)
+    samples, slots, chunk_channels = split_into_chunks(sizes, 16, x.device)
+    y_chunks = subnet(x[samples], chunk_channels)
+    assert y_chunks.shape == (len(chunk_channels), 16, 4)
+    torch.testing.assert_close(y_chunks.flatten(0, 1)[slots], subnet(x, sizes))
+
+
+@pytest.mark.parametrize(
+    "sizes, overhead, expected",
+    [
+        ([4] * 100, 8, 8),
+        ([64] * 32, 8, 64),
+        ([70] * 32, 8, 16),
+        ([70] * 32, 64, 128),
+        ([1000] * 6, 64, 1024),
+        ([8000] * 6, 8, 4096),
+        ([0, 0, 0], 8, 8),
+    ],
+)
+def test_optimal_chunk_size(sizes, overhead, expected):
+    assert optimal_chunk_size(sizes, overhead) == expected

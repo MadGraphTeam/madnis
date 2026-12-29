@@ -1,6 +1,7 @@
 import math
 from collections.abc import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -54,9 +55,25 @@ class MLP(nn.Module):
         return self.layers(x)
 
 
+def optimal_chunk_size(channel_sizes: list[int], overhead: float) -> int:
+    """
+    Chooses the chunk size for ``split_into_chunks``. Small chunks require many copies of the network
+    parameters, large chunks contain more padding.
+
+    Args:
+        channel_sizes: number of samples in each channel
+        overhead: cost of an additional chunk, relative to the cost of an additional sample
+    Returns:
+        chunk size with the lowest cost, which is a power of two between 8 and 4096
+    """
+    chunk_sizes = 2 ** np.arange(3, 13)
+    n_chunks = np.ceil(np.array(channel_sizes)[:, None] / chunk_sizes).sum(axis=0)
+    return int(chunk_sizes[np.argmin(n_chunks * (chunk_sizes + overhead))])
+
+
 def split_into_chunks(
     channel_sizes: list[int], chunk_size: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Splits up samples that are sorted by channel into chunks of equal size. Each chunk only contains
     samples from one channel, and the last chunk of every channel is padded.
@@ -68,6 +85,8 @@ def split_into_chunks(
     Returns:
         A tuple containing
 
+          - sample index for every position in the chunks, shape (n_chunks, chunk_size). It is zero
+            for the padding
           - position of every sample in the flattened array of chunks, shape (n, )
           - channel index of every chunk, shape (n_chunks, )
     """
@@ -77,13 +96,13 @@ def split_into_chunks(
     counts = torch.tensor(chunk_counts, device=device)
     padding = counts * chunk_size - sizes
     padding_before = torch.cumsum(padding, dim=0) - padding
-    slots = torch.arange(n, device=device) + torch.repeat_interleave(
-        padding_before, sizes, output_size=n
-    )
+    indices = torch.arange(n, device=device)
+    slots = indices + torch.repeat_interleave(padding_before, sizes, output_size=n)
+    samples = slots.new_zeros(n_chunks * chunk_size).index_copy(0, slots, indices)
     chunk_channels = torch.repeat_interleave(
         torch.arange(len(channel_sizes), device=device), counts, output_size=n_chunks
     )
-    return slots, chunk_channels
+    return samples.reshape((n_chunks, chunk_size)), slots, chunk_channels
 
 
 class StackedMLP(nn.Module):

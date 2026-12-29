@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from .compile import compile_dynamic
-from .mlp import MLP, StackedMLP, split_into_chunks
+from .mlp import MLP, StackedMLP, optimal_chunk_size, split_into_chunks
 from .splines import unconstrained_rational_quadratic_spline
 
 L2PI = -0.5 * math.log(2 * math.pi)
@@ -182,42 +182,31 @@ def coupling_block(
 def chunked_coupling_block(
     x_trafo: torch.Tensor,
     x_cond: torch.Tensor,
+    samples: torch.Tensor,
     slots: torch.Tensor,
     chunk_channels: torch.Tensor,
-    chunk_size: int,
     subnet: StackedMLP,
     *spline_args,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Same as ``coupling_block`` for multiple channels. All channels are evaluated at once by
-    splitting them up into chunks, see ``split_into_chunks``. Only the number of samples and the number
-    of chunks change between calls, but not the shapes for the individual channels.
+    splitting them up into chunks, see ``split_into_chunks``. Only the number of samples, the number
+    of chunks and the chunk size change between calls, but not the number of arguments.
 
     Args:
         x_trafo: components that are transformed, sorted by channel, shape (n, n_trafo)
         x_cond: inputs of the subnet, sorted by channel, shape (n, n_cond)
+        samples: sample index for every position in the chunks, shape (n_chunks, chunk_size)
         slots: position of every sample in the flattened array of chunks, shape (n, )
         chunk_channels: channel index of every chunk, shape (n_chunks, )
-        chunk_size: number of samples per chunk
         subnet: subnet
         spline_args: remaining arguments of ``spline_transform``
     Returns:
         tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
         determinants with shape (n, )
     """
-    n_chunks = chunk_channels.shape[0]
-    n_trafo, n_cond = x_trafo.shape[1], x_cond.shape[1]
-    # the padding is zero, which is always inside of the spline boundaries
-    x_trafo = x_trafo.new_zeros((n_chunks * chunk_size, n_trafo)).index_copy(
-        0, slots, x_trafo
-    )
-    x_cond = x_cond.new_zeros((n_chunks * chunk_size, n_cond)).index_copy(
-        0, slots, x_cond
-    )
     x_out, jac = spline_transform(
-        x_trafo.reshape((n_chunks, chunk_size, n_trafo)),
-        subnet(x_cond.reshape((n_chunks, chunk_size, n_cond)), chunk_channels),
-        *spline_args,
+        x_trafo[samples], subnet(x_cond[samples], chunk_channels), *spline_args
     )
     return x_out.flatten(0, 1)[slots], jac.flatten(0, 1)[slots]
 
@@ -251,7 +240,7 @@ class Flow(nn.Module, Distribution):
         min_bin_width: float = 1e-3,
         min_bin_height: float = 1e-3,
         min_bin_derivative: float = 1e-3,
-        chunk_size: int = 32,
+        chunk_size: int | None = None,
         compile: bool = False,
     ):
         """
@@ -299,7 +288,8 @@ class Flow(nn.Module, Distribution):
             min_bin_height: minimal height of the spline bins
             min_bin_derivative: minimal derivative at the spline bin edges
             chunk_size: For multi-channel flows with StackedMLP subnets, the samples of every
-                channel are split up into chunks of this size to evaluate all channels at once.
+                channel are split up into chunks of this size to evaluate all channels at once. If
+                None, it is chosen based on the channel sizes and the size of the subnets.
             compile: If True, use ``torch.compile`` for the coupling blocks. This makes the first
                 training step slow. Afterwards, batch sizes and channel sizes can change without
                 compiling again. For subnets other than MLP and StackedMLP, only the splines are
@@ -510,8 +500,13 @@ class Flow(nn.Module, Distribution):
             self.min_bin_derivative,
         )
         chunks = None
-        if isinstance(channel, list):
-            chunks = split_into_chunks(channel, self.chunk_size, x.device)
+        if isinstance(channel, list) and type(self.subnets[0]) is StackedMLP:
+            chunk_size = self.chunk_size
+            if chunk_size is None:
+                # timings on CPUs show that the overhead of a chunk grows with the size of the subnet
+                units = self.subnets[0].weights[0].shape[1]
+                chunk_size = optimal_chunk_size(channel, overhead=units / 4)
+            chunks = split_into_chunks(channel, chunk_size, x.device)
 
         blocks = list(zip(self.block_indices, self.trafo_dims, self.subnets))
         for indices, trafo_dim, subnet in reversed(blocks) if inverse else blocks:
@@ -531,7 +526,7 @@ class Flow(nn.Module, Distribution):
             elif type(subnet) is StackedMLP and chunks is not None:
                 block = chunked_coupling_block
                 tensors = (x_trafo, x_cond, *chunks)
-                args = (self.chunk_size, subnet)
+                args = (subnet,)
             else:
                 block = spline_transform
                 tensors = (x_trafo, subnet(x_cond, *channel_args))

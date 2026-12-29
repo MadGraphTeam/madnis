@@ -23,18 +23,20 @@ def _compiled(func: Callable) -> Callable:
 
 def compile_dynamic(func: Callable, *tensors: torch.Tensor) -> Callable:
     """
-    Returns a compiled version of a function where the first dimension of the given arguments is
-    allowed to change between calls without triggering a recompilation.
+    Returns a compiled version of a function where the shapes of the given arguments are allowed to
+    change between calls without triggering a recompilation. For floating point tensors, this is
+    only the first dimension. For integer tensors, i.e. indices, these are all dimensions.
 
     Args:
         func: function without data-dependent shapes and control flow
-        tensors: arguments of the function with a variable first dimension
+        tensors: arguments of the function with a variable shape
     Returns:
-        compiled function, or the function itself if one of the first dimensions is smaller than 2,
-        because torch would compile a separate version for these sizes
+        compiled function, or the function itself if one of the variable dimensions is smaller than
+        2, because torch would compile a separate version for these sizes
     """
-    if any(tensor.shape[0] < 2 for tensor in tensors):
+    dims = [1 if tensor.is_floating_point() else tensor.dim() for tensor in tensors]
+    if any(min(tensor.shape[:dim]) < 2 for tensor, dim in zip(tensors, dims)):
         return func
-    for tensor in tensors:
-        torch._dynamo.mark_dynamic(tensor, 0)
+    for tensor, dim in zip(tensors, dims):
+        torch._dynamo.mark_dynamic(tensor, list(range(dim)))
     return _compiled(func)
