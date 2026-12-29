@@ -4,12 +4,6 @@ import torch
 import torch.nn.functional as F
 
 
-# TODO: replace with torch.searchsorted
-def searchsorted(bin_locations, inputs, eps=1e-6):
-    bin_locations[..., -1] += eps
-    return torch.sum(inputs[..., None] >= bin_locations, dim=-1) - 1
-
-
 def unconstrained_rational_quadratic_spline(
     inputs: torch.Tensor,
     unnormalized_widths: torch.Tensor,
@@ -46,27 +40,16 @@ def unconstrained_rational_quadratic_spline(
         tuple containing the output tensor and the log-Jacobian determinants
         of the transformation, both with shape (..., )
     """
-    if not inverse:
-        inside_interval_mask = torch.all((inputs >= left) & (inputs <= right), dim=-1)
-    else:
-        inside_interval_mask = torch.all((inputs >= bottom) & (inputs <= top), dim=-1)
-
-    outside_interval_mask = ~inside_interval_mask
-
-    outputs = torch.zeros_like(inputs)
-    logabsdet = torch.zeros_like(inputs)
-
-    outputs[outside_interval_mask] = inputs[outside_interval_mask]
-    logabsdet[outside_interval_mask] = 0
-
-    (
-        outputs[inside_interval_mask],
-        logabsdet[inside_interval_mask],
-    ) = rational_quadratic_spline(
-        inputs=inputs[inside_interval_mask],
-        unnormalized_widths=unnormalized_widths[inside_interval_mask, :],
-        unnormalized_heights=unnormalized_heights[inside_interval_mask, :],
-        unnormalized_derivatives=unnormalized_derivatives[inside_interval_mask, :],
+    low, high = (bottom, top) if inverse else (left, right)
+    # The spline is evaluated for all points, with the outside points clamped to the interval,
+    # and torch.where selects the result. In contrast to boolean indexing, the shapes do not
+    # depend on the data, so that the function can be compiled.
+    inside = torch.all((inputs >= low) & (inputs <= high), dim=-1, keepdim=True)
+    outputs, logabsdet = rational_quadratic_spline(
+        inputs=inputs.clamp(low, high),
+        unnormalized_widths=unnormalized_widths,
+        unnormalized_heights=unnormalized_heights,
+        unnormalized_derivatives=unnormalized_derivatives,
         inverse=inverse,
         left=left,
         right=right,
@@ -76,8 +59,7 @@ def unconstrained_rational_quadratic_spline(
         min_bin_height=min_bin_height,
         min_derivative=min_derivative,
     )
-
-    return outputs, logabsdet
+    return torch.where(inside, outputs, inputs), torch.where(inside, logabsdet, 0.0)
 
 
 def rational_quadratic_spline(
@@ -120,11 +102,9 @@ def rational_quadratic_spline(
 
     widths = F.softmax(unnormalized_widths, dim=-1)
     widths = min_bin_width + (1 - min_bin_width * num_bins) * widths
-    cumwidths = torch.cumsum(widths, dim=-1)
-    cumwidths = F.pad(cumwidths, pad=(1, 0), mode="constant", value=0.0)
-    cumwidths = (right - left) * cumwidths + left
-    cumwidths[..., 0] = left
-    cumwidths[..., -1] = right
+    cumwidths = (right - left) * torch.cumsum(widths, dim=-1)[..., :-1] + left
+    cumwidths = F.pad(cumwidths, pad=(1, 0), mode="constant", value=left)
+    cumwidths = F.pad(cumwidths, pad=(0, 1), mode="constant", value=right)
     widths = cumwidths[..., 1:] - cumwidths[..., :-1]
 
     derivatives = (min_derivative + F.softplus(unnormalized_derivatives)) / (
@@ -133,17 +113,14 @@ def rational_quadratic_spline(
 
     heights = F.softmax(unnormalized_heights, dim=-1)
     heights = min_bin_height + (1 - min_bin_height * num_bins) * heights
-    cumheights = torch.cumsum(heights, dim=-1)
-    cumheights = F.pad(cumheights, pad=(1, 0), mode="constant", value=0.0)
-    cumheights = (top - bottom) * cumheights + bottom
-    cumheights[..., 0] = bottom
-    cumheights[..., -1] = top
+    cumheights = (top - bottom) * torch.cumsum(heights, dim=-1)[..., :-1] + bottom
+    cumheights = F.pad(cumheights, pad=(1, 0), mode="constant", value=bottom)
+    cumheights = F.pad(cumheights, pad=(0, 1), mode="constant", value=top)
     heights = cumheights[..., 1:] - cumheights[..., :-1]
 
-    if inverse:
-        bin_idx = searchsorted(cumheights, inputs)[..., None]
-    else:
-        bin_idx = searchsorted(cumwidths, inputs)[..., None]
+    # only compare to the inner bin edges, so that the index is always between 0 and num_bins - 1
+    inner_edges = (cumheights if inverse else cumwidths)[..., 1:-1]
+    bin_idx = torch.sum(inputs[..., None] >= inner_edges, dim=-1, keepdim=True)
 
     input_cumwidths = cumwidths.gather(-1, bin_idx)[..., 0]
     input_bin_widths = widths.gather(-1, bin_idx)[..., 0]

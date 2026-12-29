@@ -7,7 +7,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .mlp import MLP, StackedMLP
+from .compile import compile_dynamic
+from .mlp import MLP, StackedMLP, split_into_chunks
 from .splines import unconstrained_rational_quadratic_spline
 
 L2PI = -0.5 * math.log(2 * math.pi)
@@ -107,6 +108,120 @@ class Distribution(Protocol):
         return self.log_prob(x, c, channel).exp()
 
 
+def spline_transform(
+    x_trafo: torch.Tensor,
+    subnet_out: torch.Tensor,
+    bins: int,
+    inverse: bool,
+    low: float,
+    high: float,
+    min_bin_width: float,
+    min_bin_height: float,
+    min_bin_derivative: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Transforms the inputs with rational quadratic splines given by the output of a subnet.
+
+    Args:
+        x_trafo: components that are transformed, shape (..., n_trafo)
+        subnet_out: subnet output, shape (..., n_trafo * (3 * bins + 1))
+        bins: number of spline bins
+        inverse: if True, use inverted transformation (i.e. the sampling direction)
+        low: lower bound of the splines
+        high: upper bound of the splines
+        min_bin_width: minimal width of the spline bins
+        min_bin_height: minimal height of the spline bins
+        min_bin_derivative: minimal derivative at the spline bin edges
+    Returns:
+        tuple containing the transformed components with shape (..., n_trafo), and log Jacobian
+        determinants with shape (..., )
+    """
+    # split has a cheaper backward pass than slicing
+    widths, heights, derivatives = subnet_out.reshape(
+        (*x_trafo.shape, 3 * bins + 1)
+    ).split((bins, bins, bins + 1), dim=-1)
+    x_out, jac = unconstrained_rational_quadratic_spline(
+        x_trafo,
+        widths,
+        heights,
+        derivatives,
+        inverse,
+        low,
+        high,
+        low,
+        high,
+        min_bin_width,
+        min_bin_height,
+        min_bin_derivative,
+    )
+    return x_out, jac.sum(dim=-1)
+
+
+def coupling_block(
+    x_trafo: torch.Tensor,
+    x_cond: torch.Tensor,
+    subnet: nn.Module,
+    *spline_args,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Evaluates the subnet and the splines of a coupling block. Doing this in one function allows
+    ``torch.compile`` to optimize them together.
+
+    Args:
+        x_trafo: components that are transformed, shape (n, n_trafo)
+        x_cond: inputs of the subnet, shape (n, n_cond)
+        subnet: subnet
+        spline_args: remaining arguments of ``spline_transform``
+    Returns:
+        tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
+        determinants with shape (n, )
+    """
+    return spline_transform(x_trafo, subnet(x_cond), *spline_args)
+
+
+def chunked_coupling_block(
+    x_trafo: torch.Tensor,
+    x_cond: torch.Tensor,
+    slots: torch.Tensor,
+    chunk_channels: torch.Tensor,
+    chunk_size: int,
+    subnet: StackedMLP,
+    *spline_args,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Same as ``coupling_block`` for multiple channels. All channels are evaluated at once by
+    splitting them up into chunks, see ``split_into_chunks``. Only the number of samples and the number
+    of chunks change between calls, but not the shapes for the individual channels.
+
+    Args:
+        x_trafo: components that are transformed, sorted by channel, shape (n, n_trafo)
+        x_cond: inputs of the subnet, sorted by channel, shape (n, n_cond)
+        slots: position of every sample in the flattened array of chunks, shape (n, )
+        chunk_channels: channel index of every chunk, shape (n_chunks, )
+        chunk_size: number of samples per chunk
+        subnet: subnet
+        spline_args: remaining arguments of ``spline_transform``
+    Returns:
+        tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
+        determinants with shape (n, )
+    """
+    n_chunks = chunk_channels.shape[0]
+    n_trafo, n_cond = x_trafo.shape[1], x_cond.shape[1]
+    # the padding is zero, which is always inside of the spline boundaries
+    x_trafo = x_trafo.new_zeros((n_chunks * chunk_size, n_trafo)).index_copy(
+        0, slots, x_trafo
+    )
+    x_cond = x_cond.new_zeros((n_chunks * chunk_size, n_cond)).index_copy(
+        0, slots, x_cond
+    )
+    x_out, jac = spline_transform(
+        x_trafo.reshape((n_chunks, chunk_size, n_trafo)),
+        subnet(x_cond.reshape((n_chunks, chunk_size, n_cond)), chunk_channels),
+        *spline_args,
+    )
+    return x_out.flatten(0, 1)[slots], jac.flatten(0, 1)[slots]
+
+
 class Flow(nn.Module, Distribution):
     """
     Coupling-block based normalizing flow (1605.08803) using rational quadratic spline
@@ -136,6 +251,8 @@ class Flow(nn.Module, Distribution):
         min_bin_width: float = 1e-3,
         min_bin_height: float = 1e-3,
         min_bin_derivative: float = 1e-3,
+        chunk_size: int = 32,
+        compile: bool = False,
     ):
         """
         Args:
@@ -181,6 +298,12 @@ class Flow(nn.Module, Distribution):
             min_bin_width: minimal width of the spline bins
             min_bin_height: minimal height of the spline bins
             min_bin_derivative: minimal derivative at the spline bin edges
+            chunk_size: For multi-channel flows with StackedMLP subnets, the samples of every
+                channel are split up into chunks of this size to evaluate all channels at once.
+            compile: If True, use ``torch.compile`` for the coupling blocks. This makes the first
+                training step slow. Afterwards, batch sizes and channel sizes can change without
+                compiling again. For subnets other than MLP and StackedMLP, only the splines are
+                compiled.
         """
         super().__init__()
 
@@ -194,6 +317,8 @@ class Flow(nn.Module, Distribution):
         self.min_bin_width = min_bin_width
         self.min_bin_height = min_bin_height
         self.min_bin_derivative = min_bin_derivative
+        self.chunk_size = chunk_size
+        self.compile_blocks = compile
 
         if uniform_latent:
             self.spline_low = 0
@@ -267,6 +392,14 @@ class Flow(nn.Module, Distribution):
         # registered as a buffer to move with the flow, but not part of the state dict to keep
         # it compatible with older checkpoints
         self.register_buffer("condition_masks", condition_masks, persistent=False)
+        # indices of the transformed components of every block, followed by the condition components.
+        # In contrast to indexing with the masks, their number is known without looking at the data
+        self.register_buffer(
+            "block_indices",
+            torch.argsort(condition_masks.int(), dim=1, stable=True),
+            persistent=False,
+        )
+        self.trafo_dims = (~condition_masks).sum(dim=1).tolist()
 
         self.subnets = nn.ModuleList()
         # needed to get one fake dim when 1D only
@@ -367,40 +500,51 @@ class Flow(nn.Module, Distribution):
         else:
             channel_args = (channel,)
 
-        batch_size = x.shape[0]
-        if inverse:
-            blocks = zip(reversed(self.condition_masks), reversed(self.subnets))
-        else:
-            blocks = zip(self.condition_masks, self.subnets)
-        for mask, subnet in blocks:
-            inv_mask = ~mask
-            x_trafo = x[:, inv_mask]
-            x_cond = x[:, mask] if self.dims_in > 1 else torch.ones_like(x_trafo)
+        spline_args = (
+            self.bins,
+            inverse,
+            self.spline_low,
+            self.spline_high,
+            self.min_bin_width,
+            self.min_bin_height,
+            self.min_bin_derivative,
+        )
+        chunks = None
+        if isinstance(channel, list):
+            chunks = split_into_chunks(channel, self.chunk_size, x.device)
+
+        blocks = list(zip(self.block_indices, self.trafo_dims, self.subnets))
+        for indices, trafo_dim, subnet in reversed(blocks) if inverse else blocks:
+            trafo_indices = indices[:trafo_dim]
+            x_trafo = x[:, trafo_indices]
+            if self.dims_in > 1:
+                x_cond = x[:, indices[trafo_dim:]]
+            else:
+                x_cond = torch.ones_like(x_trafo)
             if c is not None:
                 x_cond = torch.cat((x_cond, c), dim=1)
-            subnet_out = subnet(x_cond, *channel_args).reshape(
-                (batch_size, x_trafo.shape[1], -1)
-            )
-            x_out, block_jac = unconstrained_rational_quadratic_spline(
-                x_trafo,
-                subnet_out[:, :, : self.bins],
-                subnet_out[:, :, self.bins : 2 * self.bins],
-                subnet_out[:, :, 2 * self.bins :],
-                inverse,
-                self.spline_low,
-                self.spline_high,
-                self.spline_low,
-                self.spline_high,
-                self.min_bin_width,
-                self.min_bin_height,
-                self.min_bin_derivative,
-            )
-            x[:, inv_mask] = x_out
-            jac += block_jac.sum(dim=1)
+
+            if type(subnet) is MLP and self.channels is None:
+                block = coupling_block
+                tensors = (x_trafo, x_cond)
+                args = (subnet,)
+            elif type(subnet) is StackedMLP and chunks is not None:
+                block = chunked_coupling_block
+                tensors = (x_trafo, x_cond, *chunks)
+                args = (self.chunk_size, subnet)
+            else:
+                block = spline_transform
+                tensors = (x_trafo, subnet(x_cond, *channel_args))
+                args = ()
+            if self.compile_blocks:
+                block = compile_dynamic(block, *tensors)
+            x_out, block_jac = block(*tensors, *args, *spline_args)
+            x = x.index_copy(1, trafo_indices, x_out)
+            jac = jac + block_jac
 
         if inverse:
             x, map_jac = self._apply_mappings(x, False, channel)
-            jac += map_jac
+            jac = jac + map_jac
 
         if channel_perm is not None:
             channel_perm_inv = torch.argsort(channel_perm)

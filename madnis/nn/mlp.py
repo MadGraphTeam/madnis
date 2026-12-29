@@ -54,6 +54,38 @@ class MLP(nn.Module):
         return self.layers(x)
 
 
+def split_into_chunks(
+    channel_sizes: list[int], chunk_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Splits up samples that are sorted by channel into chunks of equal size. Each chunk only contains
+    samples from one channel, and the last chunk of every channel is padded.
+
+    Args:
+        channel_sizes: number of samples in each channel
+        chunk_size: number of samples per chunk
+        device: device of the returned tensors
+    Returns:
+        A tuple containing
+
+          - position of every sample in the flattened array of chunks, shape (n, )
+          - channel index of every chunk, shape (n_chunks, )
+    """
+    chunk_counts = [(size + chunk_size - 1) // chunk_size for size in channel_sizes]
+    n, n_chunks = sum(channel_sizes), sum(chunk_counts)
+    sizes = torch.tensor(channel_sizes, device=device)
+    counts = torch.tensor(chunk_counts, device=device)
+    padding = counts * chunk_size - sizes
+    padding_before = torch.cumsum(padding, dim=0) - padding
+    slots = torch.arange(n, device=device) + torch.repeat_interleave(
+        padding_before, sizes, output_size=n
+    )
+    chunk_channels = torch.repeat_interleave(
+        torch.arange(len(channel_sizes), device=device), counts, output_size=n_chunks
+    )
+    return slots, chunk_channels
+
+
 class StackedMLP(nn.Module):
     """
     Builds multiple independent MLPs that can be efficiently evaluated in parallel.
@@ -148,25 +180,51 @@ class StackedMLP(nn.Module):
             batch_size, -1
         )
 
+    def _forward_chunks(
+        self, x: torch.Tensor, chunk_channels: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Evaluates the network for chunks of samples, see ``split_into_chunks``.
+
+        Args:
+            x: network input, shape (n_chunks, chunk_size, features_in)
+            chunk_channels: channel index of every chunk, shape (n_chunks, )
+        Returns:
+            network output, shape (n_chunks, chunk_size, features_out)
+        """
+        # older torch versions can not compile loops over a ParameterList
+        for i in range(len(self.weights)):
+            if i > 0:
+                x = self.activation(x)
+            w = self.weights[i][chunk_channels]
+            b = self.biases[i][chunk_channels]
+            x = torch.baddbmm(b[:, None, :], x, w.transpose(1, 2))
+        return x
+
     def forward(
         self,
         x: torch.Tensor,
-        channel: list[int] | int | None = None,
+        channel: torch.Tensor | list[int] | int | None = None,
     ) -> torch.Tensor:
         """
         Evaluates the network.
 
         Args:
-            x: network input, shape (n, features_in)
+            x: network input, shape (n, features_in), or (n_chunks, chunk_size, features_in) if
+                the channels are given as a tensor
             channel: encodes the channel of the samples. It must have one of the following types:
 
+                - `Tensor`: integer tensor of shape (n_chunks, ), containing the channel index for
+                  every chunk of samples;
                 - `list`: list of integers, specifying the number of samples in each channel;
                 - `int`: integer specifying a single channel containing all the samples;
                 - `None`: all channels contain the same number of samples.
         Returns:
-            network output, shape (n, features_out)
+            network output, same shape as x except for the last dimension
         """
-        if isinstance(channel, list):
+        if isinstance(channel, torch.Tensor):
+            return self._forward_chunks(x, channel)
+        elif isinstance(channel, list):
             return torch.cat(
                 [
                     self._forward_single(xi, i)
