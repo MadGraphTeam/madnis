@@ -210,3 +210,122 @@ def rational_quadratic_spline(
         logabsdet = torch.log(derivative_numerator) - 2 * torch.log(denominator)
 
         return outputs, logabsdet
+
+
+def quadratic_spline(
+    inputs: torch.Tensor,
+    unnormalized_widths: torch.Tensor,
+    unnormalized_densities: torch.Tensor,
+    inverse: bool = False,
+    low: float = 0.0,
+    high: float = 1.0,
+    min_bin_width: float = 1e-3,
+    min_density: float = 1e-3,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Quadratic spline transformations as introduced in 1808.03856. The density is continuous and
+    linear in every bin. The input points have to be within the spline boundaries.
+
+    Args:
+        inputs: input tensor, shape (..., )
+        unnormalized_widths: unnormalized spline bin widths, shape (..., n_bins)
+        unnormalized_densities: logarithm of the unnormalized density at the spline bin edges,
+            shape (..., n_bins + 1)
+        inverse: if True, perform inverse transformation
+        low: lower bound of inputs and outputs
+        high: upper bound of inputs and outputs
+        min_bin_width: minimal bin width, relative to the size of the interval
+        min_density: minimal density, relative to a uniform distribution
+    Returns:
+        tuple containing the output tensor and the log-Jacobian determinants
+        of the transformation, both with shape (..., )
+    """
+    num_bins = unnormalized_widths.shape[-1]
+    inputs = (inputs - low) / (high - low)
+    widths = softmax(unnormalized_widths)
+    widths = min_bin_width + (1 - min_bin_width * num_bins) * widths
+    densities = torch.exp(
+        unnormalized_densities
+        - unnormalized_densities.detach().amax(dim=-1, keepdim=True)
+    )
+    area = (densities[..., :-1] + densities[..., 1:]) / 2 * widths
+    densities = min_density + (1 - min_density) * densities / area.sum(
+        dim=-1, keepdim=True
+    )
+    heights = (densities[..., :-1] + densities[..., 1:]) / 2 * widths
+
+    x_edges = F.pad(torch.cumsum(widths, dim=-1)[..., :-1], pad=(1, 0))
+    y_edges = F.pad(torch.cumsum(heights, dim=-1)[..., :-1], pad=(1, 0))
+    edges = y_edges if inverse else x_edges
+    bin_idx = torch.sum(inputs[..., None] >= edges[..., 1:], dim=-1, keepdim=True)
+    x_left, y_left, width, d_left, d_right = (
+        values.gather(-1, index).squeeze(-1)
+        for values, index in (
+            (x_edges, bin_idx),
+            (y_edges, bin_idx),
+            (widths, bin_idx),
+            (densities, bin_idx),
+            (densities, bin_idx + 1),
+        )
+    )
+
+    # the density is d_left + slope * alpha for the relative position alpha inside the bin
+    slope = d_right - d_left
+    if inverse:
+        area = (inputs - y_left) / width
+        discriminant = d_left.square() + 2 * slope * area
+        alpha = 2 * area / (d_left + torch.sqrt(discriminant.clamp(min=0.0)))
+        alpha = alpha.clamp(0.0, 1.0)
+        outputs = x_left + width * alpha
+    else:
+        alpha = ((inputs - x_left) / width).clamp(0.0, 1.0)
+        outputs = y_left + width * alpha * (d_left + slope * alpha / 2)
+    logabsdet = torch.log(d_left + slope * alpha)
+    outputs = (low + (high - low) * outputs).clamp(low, high)
+    return outputs, -logabsdet if inverse else logabsdet
+
+
+def affine_spline(
+    inputs: torch.Tensor,
+    unnormalized_heights: torch.Tensor,
+    inverse: bool = False,
+    low: float = 0.0,
+    high: float = 1.0,
+    min_bin_height: float = 1e-3,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Piecewise affine transformations as introduced in 1808.03856. The density is constant in every
+    bin. All bins have the same width, because the gradients for the positions of the bin edges are
+    not correct for a discontinuous density. The input points have to be within the spline
+    boundaries.
+
+    Args:
+        inputs: input tensor, shape (..., )
+        unnormalized_heights: unnormalized spline bin heights, shape (..., n_bins)
+        inverse: if True, perform inverse transformation
+        low: lower bound of inputs and outputs
+        high: upper bound of inputs and outputs
+        min_bin_height: minimal bin height, relative to the size of the interval
+    Returns:
+        tuple containing the output tensor and the log-Jacobian determinants
+        of the transformation, both with shape (..., )
+    """
+    num_bins = unnormalized_heights.shape[-1]
+    inputs = (inputs - low) / (high - low)
+    heights = softmax(unnormalized_heights)
+    heights = min_bin_height + (1 - min_bin_height * num_bins) * heights
+    y_edges = F.pad(torch.cumsum(heights, dim=-1)[..., :-1], pad=(1, 0))
+    if inverse:
+        bin_idx = torch.sum(inputs[..., None] >= y_edges[..., 1:], dim=-1, keepdim=True)
+    else:
+        bin_idx = (inputs[..., None] * num_bins).long().clamp(max=num_bins - 1)
+    y_left = y_edges.gather(-1, bin_idx).squeeze(-1)
+    height = heights.gather(-1, bin_idx).squeeze(-1)
+    bin_idx = bin_idx.squeeze(-1)
+    if inverse:
+        outputs = (bin_idx + ((inputs - y_left) / height).clamp(0.0, 1.0)) / num_bins
+    else:
+        outputs = y_left + height * (inputs * num_bins - bin_idx).clamp(0.0, 1.0)
+    logabsdet = torch.log(height * num_bins)
+    outputs = (low + (high - low) * outputs).clamp(low, high)
+    return outputs, -logabsdet if inverse else logabsdet

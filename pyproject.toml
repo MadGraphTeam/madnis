@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 
+[tool.setuptools.package-data]
+"madnis.native" = ["*.h", "*.cu"]
+
 [tool.black]
 line-length = 88
 target-version = ["py311"]

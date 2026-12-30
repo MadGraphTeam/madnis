@@ -1,0 +1,1 @@
+include madnis/native/*.cpp madnis/native/*.h madnis/native/*.cu

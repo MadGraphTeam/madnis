@@ -3,7 +3,13 @@
 import pytest
 import torch
 
-from madnis.nn import rational_quadratic_spline, unconstrained_rational_quadratic_spline
+from madnis.nn import (
+    Flow,
+    affine_spline,
+    quadratic_spline,
+    rational_quadratic_spline,
+    unconstrained_rational_quadratic_spline,
+)
 from madnis.nn.splines import softmax
 
 BINS = 8
@@ -86,3 +92,66 @@ def test_softmax():
     torch.testing.assert_close(*results)
     # other devices use the implementation in torch
     assert softmax(x.to("meta")).shape == x.shape
+
+
+SPLINES = {"quadratic": 2 * BINS + 1, "affine": BINS}
+
+
+def evaluate_spline(spline, x, params, inverse=False, bounds=(0.0, 1.0)):
+    if spline == "quadratic":
+        params = params.split((BINS, BINS + 1), dim=-1)
+        return quadratic_spline(x, *params, inverse, *bounds)
+    return affine_spline(x, params, inverse, *bounds)
+
+
+@pytest.mark.parametrize("bounds", [(0.0, 1.0), (-3.0, 5.0)])
+@pytest.mark.parametrize("spline", SPLINES)
+def test_other_splines(spline, bounds):
+    """inverse, Jacobian and boundaries of the quadratic and affine splines"""
+    gen = torch.Generator().manual_seed(42)
+    params = torch.randn((1000, SPLINES[spline]), generator=gen, dtype=torch.float64)
+    x = torch.rand(1000, generator=gen, dtype=torch.float64)
+    x = bounds[0] + (bounds[1] - bounds[0]) * x
+    x[:2] = torch.tensor(bounds)
+    x.requires_grad_()
+    y, log_jac = evaluate_spline(spline, x, params, False, bounds)
+    x_inv, log_jac_inv = evaluate_spline(spline, y, params, True, bounds)
+    torch.testing.assert_close(x_inv, x)
+    torch.testing.assert_close(log_jac_inv, -log_jac)
+    torch.testing.assert_close(y[:2], x[:2])
+    (grad,) = torch.autograd.grad(y.sum(), x)
+    # the gradient is zero for points on the boundary because they are clamped
+    torch.testing.assert_close(grad[2:].log(), log_jac[2:])
+
+
+def test_density_of_other_splines():
+    """
+    The density is linear and continuous for quadratic splines, and constant in bins of equal width
+    for affine splines
+    """
+    gen = torch.Generator().manual_seed(42)
+    x = torch.linspace(0, 1, 100 * BINS + 1, dtype=torch.float64)
+    params = torch.randn(2 * BINS + 1, generator=gen, dtype=torch.float64)
+    params = params.expand((len(x), -1))
+    density = evaluate_spline("quadratic", x, params)[1].exp()
+    assert density.diff().abs().max() < 0.1
+    # the second derivative is zero, except around the bin edges
+    assert (density.diff(n=2).abs() > 1e-10).sum() <= 2 * BINS
+    density = evaluate_spline("affine", x, params[:, :BINS])[1].exp()
+    in_bins = density[:-1].reshape((BINS, 100))
+    torch.testing.assert_close(in_bins, in_bins[:, :1].expand((-1, 100)))
+
+
+@pytest.mark.parametrize("spline", ["rqs", "quadratic", "affine"])
+def test_init_with_grid(spline):
+    """the density of the initialized flow is similar to the one of the VEGAS grid"""
+    flow = Flow(2, spline=spline, bins=12).double()
+    probability = torch.linspace(0, 1, 65, dtype=torch.float64)
+    # density proportional to x^(-1/2) for the first and uniform for the second component
+    flow.init_with_grid(torch.stack((probability**2, probability)))
+    x = torch.rand((20000, 2), dtype=torch.float64)
+    ratio = 0.5 * x[:, 0] ** (-0.5) / flow.prob(x).detach()
+    assert ratio[x[:, 0] > 0.1].log().abs().max() < 0.3
+    samples = flow.sample(20000, dtype=torch.float64).detach()
+    assert abs(samples[:, 0].mean() - 1 / 3) < 0.02
+    assert abs(samples[:, 1].mean() - 1 / 2) < 0.02

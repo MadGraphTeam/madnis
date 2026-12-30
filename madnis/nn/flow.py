@@ -7,11 +7,29 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from ..native import (
+    cpu_library,
+    flow_transform_cpu,
+    spline_transform_cpu,
+    spline_transform_cuda,
+    supports_flow,
+)
 from .compile import compile_dynamic
 from .mlp import MLP, StackedMLP, optimal_chunk_size, split_into_chunks
-from .splines import unconstrained_rational_quadratic_spline
+from .splines import (
+    affine_spline,
+    quadratic_spline,
+    unconstrained_rational_quadratic_spline,
+)
 
 L2PI = -0.5 * math.log(2 * math.pi)
+
+# number of parameters per transformed component as a function of the number of bins
+SPLINE_PARAMS = {
+    "rqs": lambda bins: 3 * bins + 1,
+    "quadratic": lambda bins: 2 * bins + 1,
+    "affine": lambda bins: bins,
+}
 
 Mapping = Callable[[torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]]
 
@@ -111,6 +129,7 @@ class Distribution(Protocol):
 def spline_transform(
     x_trafo: torch.Tensor,
     subnet_out: torch.Tensor,
+    spline: str,
     bins: int,
     inverse: bool,
     low: float,
@@ -120,11 +139,12 @@ def spline_transform(
     min_bin_derivative: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Transforms the inputs with rational quadratic splines given by the output of a subnet.
+    Transforms the inputs with splines given by the output of a subnet.
 
     Args:
         x_trafo: components that are transformed, shape (..., n_trafo)
-        subnet_out: subnet output, shape (..., n_trafo * (3 * bins + 1))
+        subnet_out: subnet output, shape (..., n_trafo * n_params)
+        spline: type of the spline, "rqs", "quadratic" or "affine"
         bins: number of spline bins
         inverse: if True, use inverted transformation (i.e. the sampling direction)
         low: lower bound of the splines
@@ -136,31 +156,35 @@ def spline_transform(
         tuple containing the transformed components with shape (..., n_trafo), and log Jacobian
         determinants with shape (..., )
     """
-    # split has a cheaper backward pass than slicing
-    widths, heights, derivatives = subnet_out.reshape(
-        (*x_trafo.shape, 3 * bins + 1)
-    ).split((bins, bins, bins + 1), dim=-1)
-    x_out, jac = unconstrained_rational_quadratic_spline(
-        x_trafo,
-        widths,
-        heights,
-        derivatives,
-        inverse,
-        low,
-        high,
-        low,
-        high,
-        min_bin_width,
-        min_bin_height,
-        min_bin_derivative,
-    )
-    return x_out, jac.sum(dim=-1)
+    params = subnet_out.reshape((*x_trafo.shape, SPLINE_PARAMS[spline](bins)))
+    if spline == "rqs":
+        # split has a cheaper backward pass than slicing
+        widths, heights, derivatives = params.split((bins, bins, bins + 1), dim=-1)
+        x_out, jac = unconstrained_rational_quadratic_spline(
+            *(x_trafo, widths, heights, derivatives, inverse, low, high, low, high),
+            *(min_bin_width, min_bin_height, min_bin_derivative),
+        )
+        return x_out, jac.sum(dim=-1)
+
+    # like for the RQ splines, points outside of the bounds are mapped onto themselves
+    inside = torch.all((x_trafo >= low) & (x_trafo <= high), dim=-1, keepdim=True)
+    args = (inverse, low, high)
+    x = x_trafo.clamp(low, high)
+    if spline == "quadratic":
+        widths, densities = params.split((bins, bins + 1), dim=-1)
+        mins = (min_bin_width, min_bin_height)
+        x_out, jac = quadratic_spline(x, widths, densities, *args, *mins)
+    else:
+        x_out, jac = affine_spline(x, params, *args, min_bin_height)
+    jac = torch.where(inside, jac, 0.0).sum(dim=-1)
+    return torch.where(inside, x_out, x_trafo), jac
 
 
 def coupling_block(
     x_trafo: torch.Tensor,
     x_cond: torch.Tensor,
     subnet: nn.Module,
+    spline_function: Callable,
     *spline_args,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
@@ -171,12 +195,13 @@ def coupling_block(
         x_trafo: components that are transformed, shape (n, n_trafo)
         x_cond: inputs of the subnet, shape (n, n_cond)
         subnet: subnet
-        spline_args: remaining arguments of ``spline_transform``
+        spline_function: ``spline_transform`` or the same function with native kernels
+        spline_args: remaining arguments of the spline function
     Returns:
         tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
         determinants with shape (n, )
     """
-    return spline_transform(x_trafo, subnet(x_cond), *spline_args)
+    return spline_function(x_trafo, subnet(x_cond), *spline_args)
 
 
 def chunked_coupling_block(
@@ -186,6 +211,7 @@ def chunked_coupling_block(
     slots: torch.Tensor,
     chunk_channels: torch.Tensor,
     subnet: StackedMLP,
+    spline_function: Callable,
     *spline_args,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
@@ -200,7 +226,8 @@ def chunked_coupling_block(
         slots: position of every sample in the flattened array of chunks, shape (n, )
         chunk_channels: channel index of every chunk, shape (n_chunks, )
         subnet: subnet
-        spline_args: remaining arguments of ``spline_transform``
+        spline_function: ``spline_transform`` or the same function with native kernels
+        spline_args: remaining arguments of the spline function
     Returns:
         tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
         determinants with shape (n, )
@@ -209,7 +236,7 @@ def chunked_coupling_block(
     samples_flat = samples.flatten()
     x_trafo = x_trafo.index_select(0, samples_flat).unflatten(0, samples.shape)
     x_cond = x_cond.index_select(0, samples_flat).unflatten(0, samples.shape)
-    x_out, jac = spline_transform(x_trafo, subnet(x_cond, chunk_channels), *spline_args)
+    x_out, jac = spline_function(x_trafo, subnet(x_cond, chunk_channels), *spline_args)
     x_out = x_out.flatten(0, 1).index_select(0, slots)
     jac = jac.flatten(0, 1).index_select(0, slots)
     return x_out, jac
@@ -246,6 +273,8 @@ class Flow(nn.Module, Distribution):
         min_bin_derivative: float = 1e-3,
         chunk_size: int | None = None,
         compile: bool = False,
+        spline: Literal["rqs", "quadratic", "affine"] = "rqs",
+        native: bool | None = None,
     ):
         """
         Args:
@@ -285,11 +314,12 @@ class Flow(nn.Module, Distribution):
                 arguments of the function are the input data and a boolean whether the
                 transformation is inverted. It must return the transformed value and the logarithm
                 of the Jacobian determinant of the transformation.
-            bins: number of RQ spline bins
+            bins: number of spline bins
             spline_bounds: If uniform_latent=False, the splines are defined on the interval
                 [-spline_bounds, spline_bounds].
             min_bin_width: minimal width of the spline bins
-            min_bin_height: minimal height of the spline bins
+            min_bin_height: minimal height of the spline bins. For quadratic splines, minimal
+                density relative to a uniform distribution.
             min_bin_derivative: minimal derivative at the spline bin edges
             chunk_size: For multi-channel flows with StackedMLP subnets, the samples of every
                 channel are split up into chunks of this size to evaluate all channels at once. If
@@ -298,6 +328,15 @@ class Flow(nn.Module, Distribution):
                 training step slow. Afterwards, batch sizes and channel sizes can change without
                 compiling again. For subnets other than MLP and StackedMLP, only the splines are
                 compiled.
+            spline: Type of the splines. "rqs": rational quadratic splines. "quadratic": quadratic
+                splines, i.e. a continuous and piecewise linear density. "affine": affine splines
+                with bins of equal width, i.e. a piecewise constant density. They have fewer
+                parameters and are faster, but less flexible.
+            native: If None, use C++ kernels on CPUs, if they are available. They need subnets of
+                type MLP or StackedMLP with (leaky) ReLU activation, otherwise only the splines are
+                evaluated with C++. If True, also use CUDA kernels for the splines on GPUs, and
+                raise an error if there are no native kernels. If False, only use PyTorch. Native
+                kernels do not support second derivatives.
         """
         super().__init__()
 
@@ -313,13 +352,21 @@ class Flow(nn.Module, Distribution):
         self.min_bin_derivative = min_bin_derivative
         self.chunk_size = chunk_size
         self.compile_blocks = compile
+        if spline not in SPLINE_PARAMS:
+            raise ValueError(f"Unknown spline type {spline}")
+        if compile and native:
+            raise ValueError("compile and native can not be used at the same time")
+        self.spline = spline
+        self.native = native
 
-        if uniform_latent:
-            self.spline_low = 0
-            self.spline_high = 1
-        else:
-            self.spline_low = -spline_bounds
-            self.spline_high = spline_bounds
+        # boundaries of the splines, and minimal width, height and derivative of the bins
+        self.spline_bounds = (
+            0.0 if uniform_latent else -float(spline_bounds),
+            1.0 if uniform_latent else float(spline_bounds),
+            min_bin_width,
+            min_bin_height,
+            min_bin_derivative,
+        )
 
         if subnet_constructor is None:
             if channels is None:
@@ -403,7 +450,7 @@ class Flow(nn.Module, Distribution):
             self.subnets.append(
                 subnet_constructor(
                     dims_cond + dims_c + dim1,
-                    (dims_in - dims_cond) * (3 * bins + 1),
+                    (dims_in - dims_cond) * SPLINE_PARAMS[spline](bins),
                 )
             )
 
@@ -440,6 +487,103 @@ class Flow(nn.Module, Distribution):
             map_jac.append(jm)
         return torch.cat(map_x, dim=0), torch.cat(map_jac, dim=0)
 
+    def _native_kernels(self, x: torch.Tensor, c: torch.Tensor | None) -> str | None:
+        """
+        Selects the native kernels for the given input.
+
+        Args:
+            x: input data, shape (n, dims_in)
+            c: condition, shape (n, dims_c) or None for an unconditional flow
+        Returns:
+            "flow" to use the C++ kernels for all blocks, "spline" to use them only for the splines,
+            "cuda" to use the CUDA kernels for the splines, or None to use PyTorch
+        """
+        if self.native is False or self.compile_blocks:
+            return None
+        if x.device.type == "cuda" and self.native:
+            return "cuda"
+        if x.device.type == "cpu" and x.is_floating_point():
+            if cpu_library() is not None:
+                return "flow" if supports_flow(self, x, c) else "spline"
+        if self.native:
+            raise RuntimeError(
+                f"No native kernels available for the device {x.device}. On CPUs, they are "
+                "compiled when madnis is installed, which requires a C++ compiler."
+            )
+        return None
+
+    def _transform_blocks(
+        self,
+        x: torch.Tensor,
+        c: torch.Tensor | None,
+        channel: list[int] | int | None,
+        inverse: bool,
+        native: str | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Evaluates all coupling blocks with PyTorch.
+
+        Args:
+            x: input data, sorted by channel, shape (n, dims_in)
+            c: condition, sorted by channel, shape (n, dims_c) or None for an unconditional flow
+            channel: channels of the samples, see ``transform``
+            inverse: if True, use inverted transformation (i.e. the sampling direction)
+            native: kernels used for the splines, see ``_native_kernels``
+        Returns:
+            tuple containing the transformed values with shape (n, dims_in), and log Jacobian
+            determinants with shape (n, ) of the coupling blocks
+        """
+        if self.channels is None:
+            channel_args = ()
+        else:
+            channel_args = (channel,)
+
+        spline_function = {
+            None: spline_transform,
+            "spline": spline_transform_cpu,
+            "cuda": spline_transform_cuda,
+        }[native]
+        spline_args = (self.spline, self.bins, inverse, *self.spline_bounds)
+        jac = None
+        chunks = None
+        if isinstance(channel, list) and type(self.subnets[0]) is StackedMLP:
+            chunk_size = self.chunk_size
+            if chunk_size is None:
+                # timings on CPUs show that the overhead of a chunk grows with the size of the subnet
+                units = self.subnets[0].weights[0].shape[1]
+                chunk_size = optimal_chunk_size(channel, overhead=units / 4)
+            chunks = split_into_chunks(channel, chunk_size, x.device)
+
+        blocks = list(zip(self.block_indices, self.trafo_dims, self.subnets))
+        for indices, trafo_dim, subnet in reversed(blocks) if inverse else blocks:
+            trafo_indices = indices[:trafo_dim]
+            x_trafo = x.index_select(1, trafo_indices)
+            if self.dims_in > 1:
+                x_cond = x.index_select(1, indices[trafo_dim:])
+            else:
+                x_cond = torch.ones_like(x_trafo)
+            if c is not None:
+                x_cond = torch.cat((x_cond, c), dim=1)
+
+            if type(subnet) is MLP and self.channels is None:
+                block = coupling_block
+                tensors = (x_trafo, x_cond)
+                args = (subnet, spline_function)
+            elif type(subnet) is StackedMLP and chunks is not None:
+                block = chunked_coupling_block
+                tensors = (x_trafo, x_cond, *chunks)
+                args = (subnet, spline_function)
+            else:
+                block = spline_function
+                tensors = (x_trafo, subnet(x_cond, *channel_args))
+                args = ()
+            if self.compile_blocks:
+                block = compile_dynamic(block, *tensors)
+            x_out, block_jac = block(*tensors, *args, *spline_args)
+            x = x.index_copy(1, trafo_indices, x_out)
+            jac = block_jac if jac is None else jac + block_jac
+        return x, jac
+
     def transform(
         self,
         x: torch.Tensor,
@@ -466,16 +610,22 @@ class Flow(nn.Module, Distribution):
             tuple containing the transformed values with shape (n, dims_in), and log Jacobian
             determinants with shape (n, ) of the transformation
         """
+        native = self._native_kernels(x, c)
+        channel_perm = None
         if isinstance(channel, torch.Tensor):
             if self.channel_remap_function is not None:
                 channel = self.channel_remap_function(channel)
+            # the C++ kernels do not need sorted samples
+            sort_channels = native != "flow" or isinstance(self.mapping, list)
+        else:
+            sort_channels = False
+        if sort_channels:
             channel_perm = torch.argsort(channel)
             x = x[channel_perm]
             c = None if c is None else c[channel_perm]
             channel = channel.bincount(minlength=self.channels).tolist()
-        else:
+        elif not isinstance(channel, torch.Tensor):
             x = x.clone()
-            channel_perm = None
             if self.channel_remap_function is not None:
                 if isinstance(channel, int):
                     channel = self.channel_remap_function(channel)
@@ -489,57 +639,11 @@ class Flow(nn.Module, Distribution):
         else:
             x, jac = self._apply_mappings(x, True, channel)
 
-        if self.channels is None:
-            channel_args = ()
+        if native == "flow":
+            x, blocks_jac = flow_transform_cpu(self, x, c, channel, inverse)
         else:
-            channel_args = (channel,)
-
-        spline_args = (
-            self.bins,
-            inverse,
-            self.spline_low,
-            self.spline_high,
-            self.min_bin_width,
-            self.min_bin_height,
-            self.min_bin_derivative,
-        )
-        chunks = None
-        if isinstance(channel, list) and type(self.subnets[0]) is StackedMLP:
-            chunk_size = self.chunk_size
-            if chunk_size is None:
-                # timings on CPUs show that the overhead of a chunk grows with the size of the subnet
-                units = self.subnets[0].weights[0].shape[1]
-                chunk_size = optimal_chunk_size(channel, overhead=units / 4)
-            chunks = split_into_chunks(channel, chunk_size, x.device)
-
-        blocks = list(zip(self.block_indices, self.trafo_dims, self.subnets))
-        for indices, trafo_dim, subnet in reversed(blocks) if inverse else blocks:
-            trafo_indices = indices[:trafo_dim]
-            x_trafo = x.index_select(1, trafo_indices)
-            if self.dims_in > 1:
-                x_cond = x.index_select(1, indices[trafo_dim:])
-            else:
-                x_cond = torch.ones_like(x_trafo)
-            if c is not None:
-                x_cond = torch.cat((x_cond, c), dim=1)
-
-            if type(subnet) is MLP and self.channels is None:
-                block = coupling_block
-                tensors = (x_trafo, x_cond)
-                args = (subnet,)
-            elif type(subnet) is StackedMLP and chunks is not None:
-                block = chunked_coupling_block
-                tensors = (x_trafo, x_cond, *chunks)
-                args = (subnet,)
-            else:
-                block = spline_transform
-                tensors = (x_trafo, subnet(x_cond, *channel_args))
-                args = ()
-            if self.compile_blocks:
-                block = compile_dynamic(block, *tensors)
-            x_out, block_jac = block(*tensors, *args, *spline_args)
-            x = x.index_copy(1, trafo_indices, x_out)
-            jac = jac + block_jac
+            x, blocks_jac = self._transform_blocks(x, c, channel, inverse, native)
+        jac = jac + blocks_jac
 
         if inverse:
             x, map_jac = self._apply_mappings(x, False, channel)
@@ -702,12 +806,76 @@ class Flow(nn.Module, Distribution):
     def init_with_grid(self, grid: torch.Tensor):
         """
         Initializes the flow using a VEGAS grid, i.e. from bins with varying width and equal
-        probability. The number of bins of this grid should be larger than the number of RQ spline
+        probability. The number of bins of this grid should be larger than the number of spline
         bins. This function then performs the bin reduction algorithm as described in [2311.01548].
 
         Args:
             grid: edges of the VEGAS grid bins with shape (dims_in, vegas_bins+1) for single-channel
                 flows or (channels, dims_in, vegas_bins+1) for multi-channel flows
+        """
+        if self.spline == "affine":
+            spline_grid = self._affine_grid(grid)
+        else:
+            spline_grid = self._reduced_grid(grid)
+
+        # Initialize weights and biases of the last layer of the subnets such that every
+        # dimension is mapped exactly once, by the first block that transforms it. For the
+        # default masks these are the first two blocks. For other masks (random permutations,
+        # one block per dimension) the first two blocks can overlap or miss dimensions.
+        # Dimensions that an earlier block already maps get zero biases, i.e. the identity.
+        covered = torch.zeros_like(self.condition_masks[0])
+        for k, mask in enumerate(self.condition_masks):
+            transformed = ~mask
+            new = transformed & ~covered
+            if not torch.any(new):
+                continue
+            if len(grid.shape) == 3:
+                weights = self.subnets[k].weights[-1]
+                biases = self.subnets[k].biases[-1]
+            else:
+                weights = self.subnets[k].layers[-1].weight
+                biases = self.subnets[k].layers[-1].bias
+            block_grid = spline_grid[..., transformed, :].clone()
+            block_grid[..., ~new[transformed], :] = 0.0
+            nn.init.zeros_(weights)
+            with torch.no_grad():
+                biases.copy_(block_grid.flatten(start_dim=-2))
+            covered |= new
+            if torch.all(covered):
+                break
+
+    def _affine_grid(self, grid: torch.Tensor) -> torch.Tensor:
+        """
+        Computes the parameters of affine splines from a VEGAS grid. The height of a spline bin is
+        the probability of this bin for the grid.
+
+        Args:
+            grid: edges of the VEGAS grid bins with shape (..., dims_in, vegas_bins+1)
+        Returns:
+            unnormalized heights with shape (..., dims_in, bins)
+        """
+        n_grid = grid.shape[-1] - 1
+        edges = torch.arange(1, self.bins, dtype=grid.dtype, device=grid.device)
+        edges = (edges / self.bins).expand((*grid.shape[:-1], self.bins - 1))
+        index = torch.searchsorted(grid.contiguous(), edges.contiguous(), right=True)
+        index = (index - 1).clamp(0, n_grid - 1)
+        left, right = grid.gather(-1, index), grid.gather(-1, index + 1)
+        cdf = (index + (edges - left) / (right - left)) / n_grid
+        zero = torch.zeros_like(grid[..., :1])
+        h = torch.cat((zero, cdf, zero + 1), dim=-1).diff(dim=-1)
+        return torch.log(
+            torch.clip(h - self.min_bin_height, min=1e-3 * self.min_bin_height)
+        )
+
+    def _reduced_grid(self, grid: torch.Tensor) -> torch.Tensor:
+        """
+        Computes the parameters of RQ splines or quadratic splines from a VEGAS grid, using the bin
+        reduction algorithm.
+
+        Args:
+            grid: edges of the VEGAS grid bins with shape (..., dims_in, vegas_bins+1)
+        Returns:
+            unnormalized parameters of the splines with shape (..., dims_in, n_params)
         """
         # Initialize width, heights and derivatives from VEGAS grid
         w = grid.diff(dim=-1)
@@ -754,6 +922,23 @@ class Flow(nn.Module, Distribution):
             / (1 - self.bins * self.min_bin_width)
         )
         w_unnorm -= torch.mean(w_unnorm, dim=-1, keepdim=True)
+        if self.spline == "quadratic":
+            # The density at an edge is the geometric mean of the average densities in the bins next
+            # to it. The value for a single edge from the grid can be too large close to a peak,
+            # and then the density in all other bins would be too small because of the normalization
+            mean_density = h / w
+            density = torch.cat(
+                (
+                    mean_density[..., :1],
+                    torch.sqrt(mean_density[..., :-1] * mean_density[..., 1:]),
+                    mean_density[..., -1:],
+                ),
+                dim=-1,
+            )
+            density = torch.clip(
+                density - self.min_bin_height, min=1e-3 * self.min_bin_height
+            )
+            return torch.cat((w_unnorm, torch.log(density)), dim=-1)
         h_unnorm = torch.log(
             torch.clip(h - self.min_bin_height, min=1e-3 * self.min_bin_height)
             / (1 - self.bins * self.min_bin_height)
@@ -773,30 +958,4 @@ class Flow(nn.Module, Distribution):
                 )
             ),
         )
-        rqs_grid = torch.cat((w_unnorm, h_unnorm, d_unnorm), dim=-1)
-
-        # Initialize weights and biases of the last layer of the subnets such that every
-        # dimension is mapped exactly once, by the first block that transforms it. For the
-        # default masks these are the first two blocks. For other masks (random permutations,
-        # one block per dimension) the first two blocks can overlap or miss dimensions.
-        # Dimensions that an earlier block already maps get zero biases, i.e. the identity.
-        covered = torch.zeros_like(self.condition_masks[0])
-        for k, mask in enumerate(self.condition_masks):
-            transformed = ~mask
-            new = transformed & ~covered
-            if not torch.any(new):
-                continue
-            if len(grid.shape) == 3:
-                weights = self.subnets[k].weights[-1]
-                biases = self.subnets[k].biases[-1]
-            else:
-                weights = self.subnets[k].layers[-1].weight
-                biases = self.subnets[k].layers[-1].bias
-            block_grid = rqs_grid[..., transformed, :].clone()
-            block_grid[..., ~new[transformed], :] = 0.0
-            nn.init.zeros_(weights)
-            with torch.no_grad():
-                biases.copy_(block_grid.flatten(start_dim=-2))
-            covered |= new
-            if torch.all(covered):
-                break
+        return torch.cat((w_unnorm, h_unnorm, d_unnorm), dim=-1)
