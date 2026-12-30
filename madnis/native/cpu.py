@@ -97,20 +97,30 @@ def _pointer(tensor: torch.Tensor | None) -> c_void_p:
     return c_void_p(None if tensor is None else tensor.data_ptr())
 
 
-def _subnet_parameters(flow: "Flow") -> list[torch.Tensor]:
+def subnet_parameters(flow: "Flow") -> list[torch.Tensor]:
     """Weights of all blocks and layers, followed by the biases"""
     from ..nn.mlp import MLP
 
     weights, biases = [], []
     for subnet in flow.subnets:
         if isinstance(subnet, MLP):
-            linear = subnet.layers[::2]
+            linear = list(subnet.layers)[::2]  # slicing the module is slow
             weights.extend(layer.weight for layer in linear)
             biases.extend(layer.bias for layer in linear)
         else:
             weights.extend(subnet.weights)
             biases.extend(subnet.biases)
     return weights + biases
+
+
+def subnet_units(flow: "Flow", parameters: list[torch.Tensor]) -> list[int]:
+    """Number of inputs of the first layer and outputs of all layers, for all blocks"""
+    layers = len(parameters) // (2 * len(flow.subnets))
+    units = []
+    for i in range(0, len(parameters) // 2, layers):
+        weights = parameters[i : i + layers]
+        units += [weights[0].shape[-1], *(weight.shape[-2] for weight in weights)]
+    return units
 
 
 def _slope(activation: nn.Module) -> float | None:
@@ -122,14 +132,16 @@ def _slope(activation: nn.Module) -> float | None:
     return None
 
 
-def _subnet_slope(subnet: nn.Module) -> float | None:
+def subnet_slope(subnet: nn.Module) -> float | None:
     from ..nn.mlp import MLP, StackedMLP
 
     if type(subnet) is StackedMLP:
         return _slope(subnet.activation)
-    if type(subnet) is MLP and all(type(m) is nn.Linear for m in subnet.layers[::2]):
-        slopes = {_slope(module) for module in subnet.layers[1::2]} or {0.0}
-        return slopes.pop() if len(slopes) == 1 else None
+    if type(subnet) is MLP:
+        layers = list(subnet.layers)
+        if all(type(module) is nn.Linear for module in layers[::2]):
+            slopes = {_slope(module) for module in layers[1::2]} or {0.0}
+            return slopes.pop() if len(slopes) == 1 else None
     return None
 
 
@@ -148,13 +160,59 @@ def supports_flow(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) -> bool
     """
     from ..nn.mlp import MLP
 
-    slopes = {_subnet_slope(subnet) for subnet in flow.subnets}
+    slopes = {subnet_slope(subnet) for subnet in flow.subnets}
     if len(slopes) != 1 or None in slopes:
         return False
     if (flow.channels is None) != all(type(net) is MLP for net in flow.subnets):
         return False
-    tensors = _subnet_parameters(flow) + ([] if c is None else [c])
+    tensors = subnet_parameters(flow) + ([] if c is None else [c])
     return all(t.dtype == x.dtype and t.device == x.device for t in tensors)
+
+
+def check_flow_input(
+    flow: "Flow",
+    x: torch.Tensor,
+    c: torch.Tensor | None,
+    channel: torch.Tensor | list[int] | int | None,
+) -> tuple[int, torch.Tensor | list[int]]:
+    """
+    Checks the shapes of the input of the kernels, because they do not check them.
+
+    Args:
+        flow: the flow
+        x: input data, shape (n, dims_in)
+        c: condition, shape (n, dims_c) or None for an unconditional flow
+        channel: channels of the samples, see ``Flow.transform``
+    Returns:
+        tuple with the number of channels, and the channels of all samples as a tensor or the number
+        of samples in every channel as a list
+    """
+    channels = 1 if flow.channels is None else flow.channels
+    n = x.shape[0]
+    # the C++ code does not check the shapes
+    shapes = {"x": (x, (n, flow.dims_in))}
+    if flow.dims_c > 0 or c is not None:
+        shapes["c"] = (c, (n, flow.dims_c))
+    if isinstance(channel, torch.Tensor) and flow.channels is not None:
+        shapes["channel"] = (channel, (n,))
+    for name, (tensor, shape) in shapes.items():
+        if tensor is None or tensor.shape != shape:
+            found = None if tensor is None else tuple(tensor.shape)
+            raise ValueError(f"Expected shape {shape} for {name}, but got {found}")
+
+    if flow.channels is None:
+        channel = [n]
+    elif isinstance(channel, torch.Tensor):
+        # there is no pointer to the data of an empty tensor
+        channel = channel.to(torch.int64).contiguous() if n > 0 else [0] * channels
+    elif isinstance(channel, int):
+        index, channel = channel, [0] * channels
+        channel[index] = n
+    elif channel is None:
+        channel = [n // channels] * channels
+    if isinstance(channel, list) and (len(channel) != channels or sum(channel) != n):
+        raise ValueError(f"Channel sizes {channel} do not match {n} samples")
+    return channels, channel
 
 
 def _describe(
@@ -279,38 +337,9 @@ def flow_transform_cpu(
         tuple containing the transformed values with shape (n, dims_in), and log Jacobian
         determinants with shape (n, ) of the coupling blocks
     """
-    channels = 1 if flow.channels is None else flow.channels
-    n = x.shape[0]
-    # the C++ code does not check the shapes
-    shapes = {"x": (x, (n, flow.dims_in))}
-    if flow.dims_c > 0 or c is not None:
-        shapes["c"] = (c, (n, flow.dims_c))
-    if isinstance(channel, torch.Tensor) and flow.channels is not None:
-        shapes["channel"] = (channel, (n,))
-    for name, (tensor, shape) in shapes.items():
-        if tensor is None or tensor.shape != shape:
-            found = None if tensor is None else tuple(tensor.shape)
-            raise ValueError(f"Expected shape {shape} for {name}, but got {found}")
-
-    if flow.channels is None:
-        channel = [n]
-    elif isinstance(channel, torch.Tensor):
-        # there is no pointer to the data of an empty tensor
-        channel = channel.to(torch.int64).contiguous() if n > 0 else [0] * channels
-    elif isinstance(channel, int):
-        index, channel = channel, [0] * channels
-        channel[index] = n
-    elif channel is None:
-        channel = [n // channels] * channels
-    if isinstance(channel, list) and (len(channel) != channels or sum(channel) != n):
-        raise ValueError(f"Channel sizes {channel} do not match {n} samples")
-
-    parameters = _subnet_parameters(flow)
+    channels, channel = check_flow_input(flow, x, c, channel)
+    parameters = subnet_parameters(flow)
     layers = len(parameters) // (2 * len(flow.subnets))
-    units = []
-    for i in range(0, len(parameters) // 2, layers):
-        weights = parameters[i : i + layers]
-        units += [weights[0].shape[-1], *(weight.shape[-2] for weight in weights)]
     description = _describe(
         flow.spline,
         flow.bins,
@@ -318,11 +347,11 @@ def flow_transform_cpu(
         flow.spline_bounds,
         flow.dims_in,
         flow.dims_c if c is not None else 0,
-        _subnet_slope(flow.subnets[0]),
+        subnet_slope(flow.subnets[0]),
         channels,
-        flow.block_indices.flatten().tolist(),
+        flow.block_order,
         flow.trafo_dims,
-        units,
+        subnet_units(flow, parameters),
         layers,
         x.dtype,
     )

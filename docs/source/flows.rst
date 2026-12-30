@@ -157,15 +157,20 @@ normalizing flow.
 Speed
 -----
 
-On CPUs, the flows are evaluated with C++ kernels, see :doc:`installation`. They support subnets with
-ReLU or leaky ReLU activation. For other subnets, only the splines are evaluated with C++. Large
-matrix products are left to the library that is also used by PyTorch, i.e. Accelerate on macOS and MKL
-on Intel and AMD processors. The argument ``native`` of the flow controls the use of the kernels:
+On CPUs, the flows are evaluated with C++ kernels, see :doc:`installation`, and on NVIDIA GPUs with CUDA
+kernels. They support subnets with ReLU or leaky ReLU activation. For other subnets, only the splines are
+evaluated with the kernels, and the subnets with PyTorch.
 
-- ``native=None`` is the default. It uses the C++ kernels if they are available.
-- ``native=True`` also uses CUDA kernels for the splines if the flow is evaluated on a GPU. They are
-  compiled when they are used for the first time, which needs torch 2.8 or later, but not the CUDA
-  toolkit. An error is raised if there are no kernels for the device.
+On CPUs, large matrix products are left to the library that is also used by PyTorch, i.e. Accelerate on
+macOS and MKL on Intel and AMD processors. The CUDA kernels are compiled when they are used for the first
+time, which takes a few seconds. This needs torch 2.8 or later, but not the CUDA toolkit. For subnets
+with more than 128 hidden nodes, they are only used for the splines. The gradients of the parameters are
+summed in a random order on GPUs, so they can differ by rounding errors when a training is repeated.
+
+The argument ``native`` of the flow controls the use of the kernels:
+
+- ``native=None`` is the default. It uses the kernels if they are available.
+- ``native=True`` raises an error if there are no kernels for the device.
 - ``native=False`` only uses PyTorch. This is needed to compute second derivatives.
 
 Alternatively, ``compile=True`` uses ``torch.compile`` for the coupling blocks. This makes the first

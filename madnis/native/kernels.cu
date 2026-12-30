@@ -2,6 +2,8 @@
 // boundaries of the spline. transforms.h is inserted by python.
 
 #define MADNIS_FUNC __device__ inline
+#define MADNIS_NOINLINE __device__ __noinline__
+#define MADNIS_UNROLL _Pragma("unroll")
 
 template <class T> MADNIS_FUNC T select(bool mask, T a, T b) { return mask ? a : b; }
 MADNIS_FUNC float vexp(float x) { return expf(x); }

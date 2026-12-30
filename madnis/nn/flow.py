@@ -9,10 +9,13 @@ import torch.nn as nn
 
 from ..native import (
     cpu_library,
+    cuda_available,
     flow_transform_cpu,
+    flow_transform_cuda,
     spline_transform_cpu,
     spline_transform_cuda,
     supports_flow,
+    supports_flow_cuda,
 )
 from .compile import compile_dynamic
 from .mlp import MLP, StackedMLP, optimal_chunk_size, split_into_chunks
@@ -25,6 +28,8 @@ from .splines import (
 L2PI = -0.5 * math.log(2 * math.pi)
 
 # number of parameters per transformed component as a function of the number of bins
+# native kernels for all coupling blocks
+FLOW_KERNELS = {"flow": flow_transform_cpu, "cuda_flow": flow_transform_cuda}
 SPLINE_PARAMS = {
     "rqs": lambda bins: 3 * bins + 1,
     "quadratic": lambda bins: 2 * bins + 1,
@@ -332,11 +337,11 @@ class Flow(nn.Module, Distribution):
                 splines, i.e. a continuous and piecewise linear density. "affine": affine splines
                 with bins of equal width, i.e. a piecewise constant density. They have fewer
                 parameters and are faster, but less flexible.
-            native: If None, use C++ kernels on CPUs, if they are available. They need subnets of
-                type MLP or StackedMLP with (leaky) ReLU activation, otherwise only the splines are
-                evaluated with C++. If True, also use CUDA kernels for the splines on GPUs, and
-                raise an error if there are no native kernels. If False, only use PyTorch. Native
-                kernels do not support second derivatives.
+            native: If None, use C++ kernels on CPUs and CUDA kernels on GPUs, if they are available.
+                They need subnets of type MLP or StackedMLP with (leaky) ReLU activation. For other
+                subnets, and for large subnets on GPUs, only the splines are evaluated with them. If
+                True, raise an error if there are no native kernels. If False, only use PyTorch.
+                Native kernels do not support second derivatives.
         """
         super().__init__()
 
@@ -440,6 +445,8 @@ class Flow(nn.Module, Distribution):
             torch.argsort(condition_masks.int(), dim=1, stable=True),
             persistent=False,
         )
+        # the same as numbers, because copying them from a GPU is slow
+        self.block_order = self.block_indices.flatten().tolist()
         self.trafo_dims = (~condition_masks).sum(dim=1).tolist()
 
         self.subnets = nn.ModuleList()
@@ -495,20 +502,21 @@ class Flow(nn.Module, Distribution):
             x: input data, shape (n, dims_in)
             c: condition, shape (n, dims_c) or None for an unconditional flow
         Returns:
-            "flow" to use the C++ kernels for all blocks, "spline" to use them only for the splines,
-            "cuda" to use the CUDA kernels for the splines, or None to use PyTorch
+            "flow" and "cuda_flow" to use the C++ or CUDA kernels for all blocks, "spline" and
+            "cuda_spline" to use them only for the splines, or None to use PyTorch
         """
         if self.native is False or self.compile_blocks:
             return None
-        if x.device.type == "cuda" and self.native:
-            return "cuda"
+        if x.device.type == "cuda" and x.is_floating_point() and cuda_available():
+            return "cuda_flow" if supports_flow_cuda(self, x, c) else "cuda_spline"
         if x.device.type == "cpu" and x.is_floating_point():
             if cpu_library() is not None:
                 return "flow" if supports_flow(self, x, c) else "spline"
         if self.native:
             raise RuntimeError(
                 f"No native kernels available for the device {x.device}. On CPUs, they are "
-                "compiled when madnis is installed, which requires a C++ compiler."
+                "compiled when madnis is installed, which requires a C++ compiler. On GPUs, they "
+                "require a CUDA version of torch 2.8 or later."
             )
         return None
 
@@ -541,7 +549,7 @@ class Flow(nn.Module, Distribution):
         spline_function = {
             None: spline_transform,
             "spline": spline_transform_cpu,
-            "cuda": spline_transform_cuda,
+            "cuda_spline": spline_transform_cuda,
         }[native]
         spline_args = (self.spline, self.bins, inverse, *self.spline_bounds)
         jac = None
@@ -615,8 +623,8 @@ class Flow(nn.Module, Distribution):
         if isinstance(channel, torch.Tensor):
             if self.channel_remap_function is not None:
                 channel = self.channel_remap_function(channel)
-            # the C++ kernels do not need sorted samples
-            sort_channels = native != "flow" or isinstance(self.mapping, list)
+            # the kernels for the whole flow do not need sorted samples
+            sort_channels = native not in FLOW_KERNELS or isinstance(self.mapping, list)
         else:
             sort_channels = False
         if sort_channels:
@@ -639,8 +647,8 @@ class Flow(nn.Module, Distribution):
         else:
             x, jac = self._apply_mappings(x, True, channel)
 
-        if native == "flow":
-            x, blocks_jac = flow_transform_cpu(self, x, c, channel, inverse)
+        if native in FLOW_KERNELS:
+            x, blocks_jac = FLOW_KERNELS[native](self, x, c, channel, inverse)
         else:
             x, blocks_jac = self._transform_blocks(x, c, channel, inverse, native)
         jac = jac + blocks_jac

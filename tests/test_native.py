@@ -19,9 +19,12 @@ from madnis.native import cpu_library, spline_transform_cpu, spline_transform_cu
 from madnis.native.cpu import _gemm
 from madnis.native.cuda import (
     compile_kernel,
+    cuda_available,
+    flow_constants,
     kernel_name,
     kernel_source,
     nvrtc_library,
+    supports_flow_cuda,
 )
 from madnis.nn import Flow
 from madnis.nn.flow import SPLINE_PARAMS, spline_transform
@@ -300,8 +303,22 @@ def test_options(monkeypatch):
     with pytest.raises(ValueError, match="Unknown spline"):
         Flow(2, spline="cubic")
     x = torch.rand((10, 2))
-    cuda_input = SimpleNamespace(device=torch.device("cuda"))
-    assert Flow(2, native=True)._native_kernels(cuda_input, None) == "cuda"
+    cuda_input = SimpleNamespace(
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+        is_floating_point=lambda: True,
+    )
+    for available, supported, expected in (
+        (True, True, "cuda_flow"),
+        (True, False, "cuda_spline"),
+        (False, True, None),
+    ):
+        monkeypatch.setattr("madnis.nn.flow.cuda_available", lambda: available)
+        monkeypatch.setattr("madnis.nn.flow.supports_flow_cuda", lambda *_: supported)
+        assert Flow(2)._native_kernels(cuda_input, None) == expected
+        assert Flow(2, native=False)._native_kernels(cuda_input, None) is None
+    with pytest.raises(RuntimeError, match="No native kernels"):
+        Flow(2, native=True)._native_kernels(cuda_input, None)
     # without the library, PyTorch is used by default
     assert cpu_library(versions=()) is None
     monkeypatch.setattr("madnis.nn.flow.cpu_library", lambda: None)
@@ -321,16 +338,43 @@ def test_mixed_types():
     assert flow._native_kernels(x, c) == "spline"
 
 
+# Every thread of a thread block is a real thread. The blocks are evaluated one after the other
 HOST_CODE = """
+#include <atomic>
+#include <barrier>
 #include <cmath>
+#include <thread>
+#include <vector>
 #define __device__
 #define __global__
-struct Index { int x; };
-static thread_local Index blockIdx{0}, blockDim{1}, threadIdx{0};
-%s
-extern "C" void kernel(int n, int dims, %s) {
-    for (threadIdx.x = 0; threadIdx.x < n + 3; ++threadIdx.x) %s(n, dims, %s);
-}
+#define __constant__ static
+#define __shared__
+#define __noinline__
+struct Index {{ int x; }};
+static thread_local Index blockIdx, blockDim, threadIdx;
+static std::barrier<>* barrier;
+static void __syncthreads() {{ barrier->arrive_and_wait(); }}
+template <class T> void atomicAdd(T* sum, T x) {{ std::atomic_ref<T>(*sum) += x; }}
+struct Pointer {{
+    void* data;
+    template <class T> operator T*() const {{ return (T*)data; }}
+}};
+{scalar} shared[1 << 18];
+{source}
+extern "C" void kernel(int blocks, int threads, {parameters}) {{
+    std::barrier<> sync(threads);
+    barrier = &sync;
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) pool.emplace_back([=, &sync] {{
+        blockDim.x = threads;
+        threadIdx.x = t;
+        for (blockIdx.x = 0; blockIdx.x < blocks; ++blockIdx.x) {{
+            {name}({args});
+            sync.arrive_and_wait();
+        }}
+    }});
+    for (auto& thread : pool) thread.join();
+}}
 """
 
 
@@ -342,23 +386,38 @@ def cuda_on_cpu(tmp_path, monkeypatch):
     count = itertools.count()
 
     @cache
-    def load_kernel(name, bounds, device):
-        n_args = 4 if "forward" in name else 6
-        scalar = re.search("<(float|double),", name).group(1)
-        parameters = ", ".join(f"{scalar}* p{i}" for i in range(n_args))
-        args = ", ".join(f"p{i}" for i in range(n_args))
+    def load_kernel(source, name, device, shared_memory=0):
         path = tmp_path / f"kernel{next(count)}"
-        path.with_suffix(".cpp").write_text(
-            HOST_CODE % (kernel_source(bounds), parameters, name, args)
-        )
-        command = ["g++", "-std=c++17", "-O1", "-shared", "-fPIC", "-o"]
-        command += [f"{path}.so", f"{path}.cpp"]
-        subprocess.run(command, check=True)
-        kernel = ctypes.CDLL(f"{path}.so").kernel
+        function = None
 
-        def launch(n, dims, *tensors):
-            assert all(tensor.is_contiguous() for tensor in tensors)
-            kernel(n, dims, *(ctypes.c_void_p(t.data_ptr()) for t in tensors))
+        def launch(blocks, threads, *args):
+            nonlocal function
+            if function is None:
+                types = ["int" if type(arg) is int else "Pointer" for arg in args]
+                code = HOST_CODE.format(
+                    scalar=re.search("<(float|double),", name).group(1),
+                    source=source,
+                    parameters=", ".join(f"{t} p{i}" for i, t in enumerate(types)),
+                    name=name,
+                    args=", ".join(f"p{i}" for i in range(len(args))),
+                )
+                path.with_suffix(".cpp").write_text(code)
+                command = ["g++", "-std=c++20", "-O1", "-shared", "-fPIC", "-pthread"]
+                command += ["-o", f"{path}.so", f"{path}.cpp"]
+                subprocess.run(command, check=True)
+                function = ctypes.CDLL(f"{path}.so").kernel
+            assert all(isinstance(arg, int) or arg.is_contiguous() for arg in args)
+            function(
+                *(blocks, threads),
+                *(
+                    (
+                        ctypes.c_int(arg)
+                        if isinstance(arg, int)
+                        else ctypes.c_void_p(arg.data_ptr())
+                    )
+                    for arg in args
+                ),
+            )
 
         return launch
 
@@ -382,12 +441,59 @@ def test_cuda_kernels(spline, bounds, cuda_on_cpu):
         torch.testing.assert_close(*results, rtol=1e-8, atol=1e-10)
 
 
-def test_cuda_flow(cuda_on_cpu, monkeypatch):
+def test_cuda_splines(cuda_on_cpu, monkeypatch):
     flows = make_flows(channels=CHANNELS)
-    monkeypatch.setattr(flows[1], "_native_kernels", lambda x, c: "cuda")
+    monkeypatch.setattr(flows[1], "_native_kernels", lambda x, c: "cuda_spline")
     for n in (0, 200):
         x, c = random_input(flows[0], n)
         assert_same_results(flows, x, c, torch.randint(0, CHANNELS, (n,)))
+
+
+CUDA_FLOWS = {
+    "one_dim": dict(dims_in=1),
+    "conditional": dict(dims_c=2),
+    "one_dim_conditional": dict(dims_in=1, dims_c=3),
+    "gaussian": dict(uniform_latent=False),
+    "large_subnet": dict(dims_in=5, units=40, bins=11),
+    "one_layer": dict(layers=1),
+    "two_layers": dict(layers=2, units=16),
+    "leaky_relu": dict(activation=nn.LeakyReLU, dims_in=4),
+    "quadratic": dict(spline="quadratic"),
+    "affine": dict(spline="affine", dims_in=2),
+    "random_masks": dict(dims_in=6, permutations="random", blocks=4),
+}
+
+
+@pytest.mark.parametrize("name", CUDA_FLOWS)
+def test_cuda_flow(name, cuda_on_cpu, monkeypatch):
+    for channels, n in ((None, 150), (CHANNELS, 200)):
+        flows = make_flows(**CUDA_FLOWS[name], channels=channels)
+        monkeypatch.setattr(flows[1], "_native_kernels", lambda x, c: "cuda_flow")
+        x, c = random_input(flows[0], n)
+        channel = None if channels is None else torch.randint(0, CHANNELS, (n,))
+        assert_same_results(flows, x, c, channel)
+
+    x, c = random_input(flows[0], 0)
+    channel = None if channels is None else [0] * CHANNELS
+    assert_same_results(flows, x, c, channel)
+
+
+def test_supports_flow_cuda():
+    x = torch.rand((10, 2))
+    assert supports_flow_cuda(Flow(2), x, None)
+    assert not supports_flow_cuda(Flow(2, units=300), x, None)
+    assert not supports_flow_cuda(Flow(2, activation=nn.ELU), x, None)
+
+
+def test_cuda_available(monkeypatch):
+    def no_library():
+        raise OSError
+
+    monkeypatch.setattr(madnis.native.cuda, "nvrtc_library", no_library)
+    assert not cuda_available.__wrapped__()
+    monkeypatch.setattr(madnis.native.cuda, "nvrtc_library", lambda: None)
+    has_loader = hasattr(torch.cuda._utils, "_cuda_load_module")
+    assert cuda_available.__wrapped__() == has_loader
 
 
 def test_cuda_compilation():
@@ -397,6 +503,15 @@ def test_cuda_compilation():
     except (ImportError, OSError):
         pytest.skip("no NVRTC library")
     source = kernel_source(BOUNDS[0])
+    dims, units = 3, (1, 8, 38, 2, 8, 19)
+    constants, *_ = flow_constants(
+        *(dims, 0, 0.0, (0, 1, 2, 2, 0, 1), (2, 1), units, 4, 48 * 1024)
+    )
+    for function in ("flow_forward", "flow_backward"):
+        name = kernel_name(function, torch.float32, "rqs", 6, False)
+        flow_source = kernel_source(BOUNDS[0], constants)
+        binary, lowered_name = compile_kernel(flow_source, name, "sm_80")
+        assert lowered_name.encode() in binary
     for spline, function in itertools.product(
         SPLINE_PARAMS, ("spline_forward", "spline_backward")
     ):
@@ -407,14 +522,29 @@ def test_cuda_compilation():
         compile_kernel(source, "unknown", "sm_80")
 
 
+def assert_same_results_gpu(flows, n, kernels):
+    dtype = flows[0].subnets[0].weights[0].dtype
+    x, c = random_input(flows[0], n, dtype)
+    channel = torch.randint(0, CHANNELS, (n,)).cuda()
+    flows = [flow.cuda() for flow in flows]
+    x, c = x.cuda(), None if c is None else c.cuda()
+    flows[1]._native_kernels = lambda x, c: kernels
+    tolerance = 1e-7 if dtype == torch.float64 else 2e-3
+    assert_same_results(flows, x, c, channel, tolerance)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("spline", SPLINE_PARAMS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("n", [0, 1, 1000, 20000])
-def test_gpu(spline, dtype, n):
+@pytest.mark.parametrize("kernels", ["cuda_spline", "cuda_flow"])
+def test_gpu(spline, dtype, n, kernels):
     flows = make_flows(dtype, channels=CHANNELS, spline=spline, dims_c=2)
-    x, c = random_input(flows[0], n, dtype)
-    channel = torch.randint(0, CHANNELS, (n,))
-    flows = [flow.cuda() for flow in flows]
-    tolerance = 1e-7 if dtype == torch.float64 else 2e-3
-    assert_same_results(flows, x.cuda(), c.cuda(), channel.cuda(), tolerance)
+    assert_same_results_gpu(flows, n, kernels)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("name", CUDA_FLOWS)
+def test_gpu_flow(name):
+    flows = make_flows(**CUDA_FLOWS[name], channels=CHANNELS)
+    assert_same_results_gpu(flows, 5000, "cuda_flow")
