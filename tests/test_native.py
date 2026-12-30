@@ -20,7 +20,7 @@ from madnis.native.cpu import _gemm
 from madnis.native.cuda import (
     compile_kernel,
     cuda_available,
-    flow_constants,
+    flow_code,
     kernel_name,
     kernel_source,
     nvrtc_library,
@@ -359,7 +359,7 @@ struct Pointer {{
     void* data;
     template <class T> operator T*() const {{ return (T*)data; }}
 }};
-{scalar} shared[1 << 18];
+{scalar} shared[1 << 16];
 {source}
 extern "C" void kernel(int blocks, int threads, {parameters}) {{
     std::barrier<> sync(threads);
@@ -395,7 +395,7 @@ def cuda_on_cpu(tmp_path, monkeypatch):
             if function is None:
                 types = ["int" if type(arg) is int else "Pointer" for arg in args]
                 code = HOST_CODE.format(
-                    scalar=re.search("<(float|double),", name).group(1),
+                    scalar=re.search("<(float|double)", name).group(1),
                     source=source,
                     parameters=", ".join(f"{t} p{i}" for i, t in enumerate(types)),
                     name=name,
@@ -422,6 +422,12 @@ def cuda_on_cpu(tmp_path, monkeypatch):
         return launch
 
     monkeypatch.setattr(madnis.native.cuda, "load_kernel", load_kernel)
+    # small thread blocks and tiles, because switching between threads is slow. With two processors, every
+    # thread block evaluates several chunks in the backward pass
+    monkeypatch.setattr(madnis.native.cuda, "device_limits", lambda device: (1 << 16, 2))
+    for name, value in dict(THREADS=6, SAMPLES=16, TILE_ROWS=16, TILE_STEPS=8).items():
+        monkeypatch.setattr(madnis.native.cuda, name, value)
+    madnis.native.cuda.flow_code.cache_clear()
 
 
 @pytest.mark.parametrize("spline", SPLINE_PARAMS)
@@ -481,14 +487,19 @@ def test_cuda_flow(name, cuda_on_cpu, monkeypatch):
 def test_supports_flow_cuda():
     x = torch.rand((10, 2))
     assert supports_flow_cuda(Flow(2), x, None)
-    assert not supports_flow_cuda(Flow(2, units=300), x, None)
-    # only for small batches
-    large = torch.rand((20000, 2))
-    assert supports_flow_cuda(Flow(2), large, None)
-    assert supports_flow_cuda(Flow(2, units=64), x, None)
-    assert not supports_flow_cuda(Flow(2, units=64), large, None)
-    assert not supports_flow_cuda(Flow(2).double(), large.double(), None)
+    assert not supports_flow_cuda(Flow(2, units=2000), x, None)
     assert not supports_flow_cuda(Flow(2, activation=nn.ELU), x, None)
+
+
+@pytest.mark.parametrize("units", [16, 32, 100, 300, 1024])
+def test_flow_code(units):
+    """the arrays of all samples fit into the shared memory"""
+    indices, trafo_dims = (0, 1, 2, 2, 0, 1), (2, 1)
+    all_units = (1, units, units, 62, 2, units, units, 31)
+    code = flow_code(3, 0, 0.0, indices, trafo_dims, all_units, 4, 100_000)
+    assert code.samples % 4 == 0
+    assert code.forward < code.backward <= 100_000
+    assert code.params == sum((n + 1) * m for n, m in zip(all_units, all_units[1:])) - 63 * 2
 
 
 def test_cuda_available(monkeypatch):
@@ -510,12 +521,12 @@ def test_cuda_compilation():
         pytest.skip("no NVRTC library")
     source = kernel_source(BOUNDS[0])
     dims, units = 3, (1, 8, 38, 2, 8, 19)
-    constants, *_ = flow_constants(
+    code = flow_code(
         *(dims, 0, 0.0, (0, 1, 2, 2, 0, 1), (2, 1), units, 4, 48 * 1024)
     )
     for function in ("flow_forward", "flow_backward"):
         name = kernel_name(function, torch.float32, "rqs", 6, False)
-        flow_source = kernel_source(BOUNDS[0], constants)
+        flow_source = kernel_source(BOUNDS[0], code.constants)
         binary, lowered_name = compile_kernel(flow_source, name, "sm_80")
         assert lowered_name.encode() in binary
     for spline, function in itertools.product(
@@ -554,3 +565,15 @@ def test_gpu(spline, dtype, n, kernels):
 def test_gpu_flow(name):
     flows = make_flows(**CUDA_FLOWS[name], channels=CHANNELS)
     assert_same_results_gpu(flows, 5000, "cuda_flow")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("units", [32, 300])
+def test_gpu_reproducible(units):
+    """large subnets, and exactly the same gradients in every evaluation"""
+    flows = make_flows(torch.float32, dims_in=6, units=units, bins=10, channels=CHANNELS)
+    assert_same_results_gpu(flows, 30000, "cuda_flow")
+    x = torch.rand((30000, 6), device="cuda")
+    channel = torch.randint(0, CHANNELS, (30000,), device="cuda")
+    first, second = [evaluate(flows[1], x, None, channel, False) for _ in range(2)]
+    assert all(torch.equal(a, b) for a, b in zip(first, second))

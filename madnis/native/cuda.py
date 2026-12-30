@@ -3,7 +3,7 @@ from collections.abc import Callable
 from functools import cache
 from itertools import accumulate
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -25,17 +25,19 @@ SPLINES = {"rqs": "RationalQuadratic", "quadratic": "Quadratic", "affine": "Affi
 DTYPES = {torch.float32: "float", torch.float64: "double"}
 # threads per block for the splines
 BLOCK_SIZE = 256
-# Settings for the kernels in flow.cu, based on timings on an A100: maximal shared memory per thread block
-# in bytes, features that are kept in registers in the forward and backward pass, and samples per partial
-# sum of the gradients
+# Settings for the kernels in flow.cu: threads per thread block, largest number of samples per block,
+# preferred size of the shared memory in bytes, transformed components that are evaluated at once, and size
+# of the part of a weight matrix in the shared memory. They only change the speed
+THREADS = 128
+SAMPLES = 128
 SHARED_MEMORY = 64 * 1024
-TILE = 32
-TILE_BACKWARD = 16
-PART = 32
-# These kernels are faster than the matrix products of PyTorch if the size of the hidden layers in bytes is
-# at most FLOW_BYTES for any number of samples, and for twice this size up to FLOW_SAMPLES samples
-FLOW_BYTES = 32 * 4
-FLOW_SAMPLES = 1 << 14
+GROUP = 2
+TILE_ROWS = 128
+TILE_STEPS = 32
+# memory for partial sums of the gradients in bytes
+GRADIENT_MEMORY = 1 << 29
+# maximal number of hidden nodes
+FLOW_UNITS = 1024
 
 
 @cache
@@ -45,7 +47,7 @@ def kernel_source(bounds: tuple[float, ...], constants: str | None = None) -> st
 
     Args:
         bounds: boundaries of the spline, and minimal width, height and derivative of the bins
-        constants: constants that describe a flow, see ``flow_constants``. If None, only the kernels
+        constants: constants that describe a flow, see ``flow_code``. If None, only the kernels
             for the splines are included
     Returns:
         CUDA code without includes
@@ -62,8 +64,27 @@ def kernel_source(bounds: tuple[float, ...], constants: str | None = None) -> st
     return f"#define MADNIS_BOUNDS {{{values}}}\n" + source
 
 
+class FlowCode(NamedTuple):
+    """
+    Attributes:
+        constants: CUDA code with the constants for the kernels in flow.cu
+        samples: number of samples per thread block
+        blocks: number of coupling blocks
+        params: number of parameters for one channel
+        forward: shared memory for the forward pass in bytes
+        backward: shared memory for the backward pass in bytes
+    """
+
+    constants: str
+    samples: int
+    blocks: int
+    params: int
+    forward: int
+    backward: int
+
+
 @cache
-def flow_constants(
+def flow_code(
     dims: int,
     dims_c: int,
     slope: float,
@@ -71,10 +92,10 @@ def flow_constants(
     trafo_dims: tuple[int, ...],
     units: tuple[int, ...],
     size: int,
-    shared_memory: int,
-) -> tuple[str, int, int, int]:
+    max_shared_memory: int,
+) -> FlowCode:
     """
-    Constants for the kernels in flow.cu.
+    Specializes the kernels in flow.cu for the shape of a flow.
 
     Args:
         dims: number of input dimensions
@@ -84,65 +105,73 @@ def flow_constants(
         trafo_dims: number of transformed components for all blocks
         units: number of inputs and outputs of all layers, for all blocks
         size: size of a floating point number in bytes
-        shared_memory: maximal shared memory of a thread block in bytes
-    Returns:
-        tuple with the CUDA code, the number of samples per thread block, and the size of the shared
-        memory in bytes for the forward and backward pass
+        max_shared_memory: maximal shared memory of a thread block in bytes
     """
     blocks = len(trafo_dims)
-    width = len(units) // blocks
-    units = [units[i : i + width] for i in range(0, len(units), width)]
+    layers = len(units) // blocks - 1
+    units = [units[i : i + layers + 1] for i in range(0, len(units), layers + 1)]
     indices = [indices[i : i + dims] for i in range(0, len(indices), dims)]
     sizes = [n_in * n_out for block in units for n_in, n_out in zip(block, block[1:])]
     sizes += [n_out for block in units for n_out in block[1:]]
     offsets = [0, *accumulate(sizes)]
 
-    def split(values):
-        return [values[i : i + width - 1] for i in range(0, len(values), width - 1)]
+    def round_up(n, multiple=4):
+        return -(-n // multiple) * multiple
 
-    weights = split(offsets[: blocks * (width - 1)])
-    biases = split(offsets[blocks * (width - 1) : -1])
-    aligned = [
-        [int(offset % 4 == 0 and n_in % 4 == 0) for offset, n_in in zip(*block)]
-        for block in zip(weights, units)
-    ]
-    hidden = [[0, *accumulate(block[:-1])] for block in units]
-    features = max(block[-1] for block in hidden)
-    buffer = max(max(block) for block in units)
-    backward = features + buffer + max(max(block[:-1]) for block in units)
-    samples = 128
-    while samples > 16 and samples * backward * size > shared_memory:
+    # size of the inputs of all layers. The gradient of an input is stored in place of the next one
+    inputs = [max(block[layer] for block in units) for layer in range(layers)]
+    hidden = [round_up(max(inputs[max(i - 1, 0) : i + 1])) for i in range(layers)]
+    group = min(GROUP, max(trafo_dims))
+    output = round_up(group * (units[0][-1] // trafo_dims[0]))
+    tile_rows = min(TILE_ROWS, round_up(max(output, *inputs)))
+
+    def layout(samples):
+        tile = round_up(tile_rows * TILE_STEPS, samples) // samples
+        arrays = [("HIDDEN", sum(hidden)), ("OUTPUT", output), ("X", dims)]
+        arrays += [("LOGDET", dims), ("INSIDE", 1), ("TILE", tile)]
+        n_forward = sum(length for _, length in arrays)
+        arrays += [("GRADIENT", round_up(inputs[-1])), ("GRAD_X", dims), ("GRAD_C", dims_c)]
+        lengths = [length for _, length in arrays]
+        positions = dict(zip((name for name, _ in arrays), [0, *accumulate(lengths)]))
+        return positions, n_forward * samples * size, sum(lengths) * samples * size
+
+    # large subnets need more shared memory than preferred
+    samples = SAMPLES
+    while samples > 32 and layout(samples)[2] > min(SHARED_MEMORY, max_shared_memory):
         samples //= 2
+    while samples > 4 and layout(samples)[2] > max_shared_memory:
+        samples //= 2
+    positions, forward, backward = layout(samples)
+    positions["HIDDEN"] = [0, *accumulate(hidden[:-1])]
 
-    def array(name, values, qualifier="constexpr"):
-        rows = ", ".join("{" + ", ".join(map(str, row)) + "}" for row in values)
-        return f"{qualifier} int {name}[{blocks}][{len(values[0])}] = {{{rows}}};"
+    def array(name, values):
+        """arrays are only used at positions that are not known by the compiler"""
+        rows = [", ".join(map(str, row)) for row in values]
+        return (
+            f"__constant__ const int {name}[{len(rows)}][{len(values[0])}] = "
+            f"{{{', '.join(f'{{{row}}}' for row in rows)}}};"
+        )
 
-    scalars = dict(
-        DIMS=dims,
-        DIMS_C=dims_c,
-        BLOCKS=blocks,
-        LAYERS=width - 1,
-        FEATURES=features,
-        BUFFER=buffer,
-        SAMPLES=samples,
-        TILE=TILE,
-        TILE_BACKWARD=TILE_BACKWARD,
-        PART=PART,
-    )
-    lines = [f"constexpr int {name} = {value};" for name, value in scalars.items()]
+    def split(values):
+        return [values[i : i + layers] for i in range(0, len(values), layers)]
+
+    scalars = dict(DIMS=dims, DIMS_C=dims_c, BLOCKS=blocks, LAYERS=layers)
+    scalars |= dict(PARAMS=offsets[-1], SAMPLES=samples, THREADS=THREADS, GROUP=group)
+    scalars |= dict(TILE_ROWS=tile_rows, TILE_STEPS=TILE_STEPS)
+    vectors = dict(TRAFO=trafo_dims, OFFSETS=offsets, HIDDEN=positions.pop("HIDDEN"))
+    lines = [f"constexpr double SLOPE = {slope!r};"]
+    lines += [f"constexpr int {name} = {n};" for name, n in (scalars | positions).items()]
     lines += [
-        f"constexpr double SLOPE = {slope!r};",
-        f"constexpr int TRAFO[{blocks}] = {{{', '.join(map(str, trafo_dims))}}};",
-        array("INDICES", indices, "__constant__ const"),
-        array("UNITS", units),
-        array("WEIGHTS", weights),
-        array("BIASES", biases),
-        array("ALIGNED", aligned),
-        array("HIDDEN", hidden),
+        f"__constant__ const int {name}[] = {{{', '.join(map(str, values))}}};"
+        for name, values in vectors.items()
     ]
-    forward = samples * (features + buffer) * size
-    return "\n".join(lines), samples, forward, samples * backward * size
+    lines += [
+        array("INDICES", indices),
+        array("UNITS", units),
+        array("WEIGHTS", split(offsets[: blocks * layers])),
+        array("BIASES", split(offsets[blocks * layers : -1])),
+    ]
+    return FlowCode("\n".join(lines), samples, blocks, offsets[-1], forward, backward)
 
 
 def kernel_name(
@@ -237,15 +266,24 @@ def load_kernel(
         function that launches the kernel for the given number of thread blocks, threads per block and
         arguments
     """
-    from torch.cuda._utils import _cuda_load_module
+    from torch.cuda._utils import (
+        _check_cuda,
+        _cuda_load_module,
+        _get_cuda_library,
+    )
 
     properties = torch.cuda.get_device_properties(device)
     architecture = f"sm_{properties.major}{properties.minor}"
     binary, lowered_name = compile_kernel(source, name, architecture)
     with torch.cuda.device(device):
         kernel = _cuda_load_module(binary, [lowered_name])[lowered_name]
-        if shared_memory >= 48 * 1024 and hasattr(kernel, "set_shared_memory_config"):
-            kernel.set_shared_memory_config(shared_memory)
+        if shared_memory >= 48 * 1024:
+            if hasattr(kernel, "set_shared_memory_config"):
+                kernel.set_shared_memory_config(shared_memory)
+            else:  # torch 2.8. 8 is CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+                _check_cuda(
+                    _get_cuda_library().cuFuncSetAttribute(kernel.func, 8, shared_memory)
+                )
 
     def launch(blocks: int, threads: int, *args: torch.Tensor | int):
         with torch.cuda.device(device):
@@ -319,22 +357,19 @@ def spline_transform_cuda(
     return x_out.reshape(shape), log_jac.reshape(shape[:-1])
 
 
-@cache
-def _shared_memory() -> int:
-    """Maximal shared memory of a thread block. More than 48 kB have to be supported by torch"""
-    from torch.cuda._utils import _CudaKernel
-
-    supported = hasattr(_CudaKernel, "set_shared_memory_config")
-    return SHARED_MEMORY if supported else min(SHARED_MEMORY, 48 * 1024)
+def device_limits(device: torch.device) -> tuple[int, int]:  # pragma: no cover, needs a GPU
+    """Maximal shared memory of a thread block in bytes, and number of processors of a GPU"""
+    properties = torch.cuda.get_device_properties(device)
+    return properties.shared_memory_per_block_optin, properties.multi_processor_count
 
 
 def _chunks(sizes: list[int], samples: int) -> np.ndarray:
     """
-    Distributes the samples to thread blocks, such that all samples in a block are from one channel.
+    Distributes the samples to thread blocks, such that all samples of a block are from one channel.
 
     Args:
         sizes: number of samples in every channel
-        samples: maximal number of samples per block
+        samples: maximal number of samples per thread block
     Returns:
         first sample, number of samples and channel for all blocks, shape (n_blocks, 3)
     """
@@ -347,50 +382,122 @@ def _chunks(sizes: list[int], samples: int) -> np.ndarray:
     return np.stack((start, count, channel), axis=1).astype(np.int32)
 
 
-class _FlowFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, settings, x, c, *parameters):
-        params = _flatten_dense_tensors(parameters)
-        ctx.save_for_backward(x, c, params, *parameters)
-        ctx.settings = settings
+class _FlowKernels:
+    """
+    Kernels for one evaluation of a flow.
+
+    Args:
+        name: template arguments of the kernels
+        bounds: boundaries of the spline, and minimal width, height and derivative of the bins
+        code: code for the shape of the flow
+        sizes: number of samples in every channel
+        order: indices of the samples sorted by channel, or None if they are sorted
+        device: the GPU
+        processors: number of processors of the GPU
+    """
+
+    def __init__(self, name, bounds, code, sizes, order, device, processors):
+        self.name = name
+        self.source = kernel_source(bounds, code.constants)
+        self.code = code
+        self.sizes = sizes
+        self.order = order
+        self.device = device
+        self.processors = processors
+
+    def _tensor(self, array):
+        return torch.from_numpy(array).to(self.device, non_blocking=True)
+
+    def _run(self, function, shared_memory, chunks, *args):
+        name = f"{function}{self.name}"
+        kernel = load_kernel(self.source, name, self.device, shared_memory)
+        # pointers that are not used by the kernel must still be valid arguments
+        order = (1, chunks) if self.order is None else (0, self.order)
+        kernel(len(chunks), THREADS, chunks, *order, len(self.sizes), *args)
+
+    def forward(self, params, x, c, inputs):
+        """
+        Args:
+            params: all parameters
+            x: input data
+            c: condition or None
+            inputs: tensor in which the inputs of all blocks are stored, or None
+        Returns:
+            transformed values and log Jacobian determinants
+        """
         out = torch.empty_like(x)
         log_jac = torch.empty(x.shape[0], dtype=x.dtype, device=x.device)
-        _run_flow("flow_forward", settings, x, c, params, out, log_jac)
+        save = (0, x) if inputs is None else (1, inputs)
+        if x.shape[0] > 0:
+            chunks = self._tensor(_chunks(self.sizes, self.code.samples))
+            args = (params, x, x if c is None else c, out, log_jac, *save)
+            self._run("flow_forward", self.code.forward, chunks, *args)
         return out, log_jac
+
+    def backward(self, params, inputs, c, grad_out, grad_log_jac):
+        """
+        Args:
+            params: all parameters
+            inputs: inputs of all blocks
+            c: condition or None
+            grad_out: gradients of the transformed values
+            grad_log_jac: gradients of the log Jacobian determinants
+        Returns:
+            gradients of the input data, the condition and the parameters
+        """
+        grad_x = torch.empty_like(grad_out)
+        grad_c = None if c is None else torch.empty_like(c)
+        if len(inputs) == 0:
+            return grad_x, grad_c, torch.zeros_like(params)
+        # Every thread block sums up the gradients of several chunks in its own memory. There are not
+        # more blocks than the GPU can run at once, or than fit into the memory limit
+        samples, bytes_per_block = self.code.samples, self.code.params * params.element_size()
+        n_blocks = self.processors * max(1, min(2048 // THREADS, 160 * 1024 // self.code.backward))
+        n_blocks = min(n_blocks, max(self.processors, GRADIENT_MEMORY // bytes_per_block))
+        n_chunks = sum(-(-size // samples) for size in self.sizes)
+        chunks = _chunks(self.sizes, samples * -(-n_chunks // n_blocks))
+        counts = np.bincount(chunks[:, 2], minlength=len(self.sizes))
+        first = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+        grads = torch.empty(
+            (len(chunks), self.code.params), dtype=params.dtype, device=self.device
+        )
+        args = (inputs, inputs if c is None else c, grad_out, grad_log_jac)
+        args += (grad_x, grad_x if c is None else grad_c, grads)
+        self._run("flow_backward", self.code.backward, self._tensor(chunks), params, *args)
+        grad_params = torch.empty_like(params)
+        name = f"flow_reduce<{DTYPES[params.dtype]}>"
+        kernel = load_kernel(self.source, name, self.device)
+        blocks = (params.numel() + BLOCK_SIZE - 1) // BLOCK_SIZE
+        args = (params.numel(), len(self.sizes), self._tensor(first), grads, grad_params)
+        kernel(blocks, BLOCK_SIZE, *args)
+        return grad_x, grad_c, grad_params
+
+
+class _FlowFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kernels, save, x, c, *parameters):
+        params = _flatten_dense_tensors(parameters)
+        inputs = None
+        if save:
+            inputs = x.new_empty((x.shape[0], kernels.code.blocks, x.shape[1]))
+            ctx.kernels = kernels
+            ctx.save_for_backward(c, params, inputs, *parameters)
+        return kernels.forward(params, x, c, inputs)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, *grads_out):
-        x, c, params, *parameters = ctx.saved_tensors
-        grad_x, grad_params = torch.empty_like(x), torch.zeros_like(params)
-        grad_c = grad_x if c is None else torch.empty_like(c)
+        c, params, inputs, *parameters = ctx.saved_tensors
         grads_out = [grad.contiguous() for grad in grads_out]
-        grads_in = (grad_x, grad_c, grad_params)
-        _run_flow("flow_backward", ctx.settings, x, c, params, *grads_out, *grads_in)
+        grad_x, grad_c, grad_params = ctx.kernels.backward(params, inputs, c, *grads_out)
         grads = _unflatten_dense_tensors(grad_params, parameters)
-        return None, grad_x, None if c is None else grad_c, *grads
-
-
-def _run_flow(function, settings, x, c, params, *tensors):
-    chunks, order, channels, name, bounds, constants = settings
-    if len(chunks) == 0:
-        return
-    code, samples, *shared_memory = constants
-    source = kernel_source(bounds, code)
-    name = f"{function}{name}"
-    memory = shared_memory[function == "flow_backward"]
-    kernel = load_kernel(source, name, x.device, memory)
-    # pointers that are not used by the kernel must still be valid arguments
-    order = (1, chunks) if order is None else (0, order)
-    c = x if c is None else c
-    kernel(len(chunks), samples, chunks, *order, channels, params, x, c, *tensors)
+        return None, None, grad_x, grad_c, *grads
 
 
 def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) -> bool:
     """
-    Checks whether the whole flow should be evaluated with one CUDA kernel. This needs the same subnets
-    as the C++ kernels, and is only faster than the matrix products of PyTorch for small subnets and
-    batches.
+    Checks whether the whole flow can be evaluated with one CUDA kernel. This needs the same subnets as
+    the C++ kernels, and the hidden layers of at least four samples have to fit into the shared memory.
 
     Args:
         flow: the flow
@@ -401,8 +508,7 @@ def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) ->
         return False
     parameters = subnet_parameters(flow)
     weights = parameters[: len(parameters) // 2]
-    size = max(weight.shape[-1] for weight in weights) * x.element_size()
-    return size <= (2 if x.shape[0] <= FLOW_SAMPLES else 1) * FLOW_BYTES
+    return max(weight.shape[-1] for weight in weights) <= FLOW_UNITS
 
 
 def flow_transform_cuda(
@@ -430,14 +536,14 @@ def flow_transform_cuda(
     order = None
     if isinstance(channel, torch.Tensor):
         # sorting is faster for small integers
-        order = torch.argsort(
-            channel.to(torch.int16 if channels < 2**15 else torch.int64)
-        )
+        dtype = torch.int16 if channels < 2**15 else torch.int64
+        order = torch.argsort(channel.to(dtype), stable=True)
         counts = torch.zeros(channels, dtype=torch.int64, device=x.device)
         channel = counts.scatter_add_(0, channel, torch.ones_like(channel)).tolist()
 
     parameters = subnet_parameters(flow)
-    constants = flow_constants(
+    max_shared_memory, processors = device_limits(x.device)
+    code = flow_code(
         flow.dims_in,
         flow.dims_c if c is not None else 0,
         subnet_slope(flow.subnets[0]),
@@ -445,12 +551,14 @@ def flow_transform_cuda(
         tuple(flow.trafo_dims),
         tuple(subnet_units(flow, parameters)),
         x.element_size(),
-        _shared_memory(),
-    )
-    chunks = torch.from_numpy(_chunks(channel, constants[1])).to(
-        x.device, non_blocking=True
+        max_shared_memory,
     )
     name = kernel_name("", x.dtype, flow.spline, flow.bins, inverse)
-    settings = (chunks, order, channels, name, flow.spline_bounds, constants)
-    c = None if c is None else c.contiguous()
-    return _FlowFunction.apply(settings, x.contiguous(), c, *parameters)
+    kernels = _FlowKernels(
+        name, flow.spline_bounds, code, channel, order, x.device, processors
+    )
+    tensors = (x.contiguous(), None if c is None else c.contiguous(), *parameters)
+    save = torch.is_grad_enabled() and any(
+        tensor is not None and tensor.requires_grad for tensor in tensors
+    )
+    return _FlowFunction.apply(kernels, save, *tensors)
