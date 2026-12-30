@@ -205,10 +205,14 @@ def chunked_coupling_block(
         tuple containing the transformed components with shape (n, n_trafo), and log Jacobian
         determinants with shape (n, )
     """
-    x_out, jac = spline_transform(
-        x_trafo[samples], subnet(x_cond[samples], chunk_channels), *spline_args
-    )
-    return x_out.flatten(0, 1)[slots], jac.flatten(0, 1)[slots]
+    # index_select has a much faster backward pass than indexing with []
+    samples_flat = samples.flatten()
+    x_trafo = x_trafo.index_select(0, samples_flat).unflatten(0, samples.shape)
+    x_cond = x_cond.index_select(0, samples_flat).unflatten(0, samples.shape)
+    x_out, jac = spline_transform(x_trafo, subnet(x_cond, chunk_channels), *spline_args)
+    x_out = x_out.flatten(0, 1).index_select(0, slots)
+    jac = jac.flatten(0, 1).index_select(0, slots)
+    return x_out, jac
 
 
 class Flow(nn.Module, Distribution):
@@ -511,9 +515,9 @@ class Flow(nn.Module, Distribution):
         blocks = list(zip(self.block_indices, self.trafo_dims, self.subnets))
         for indices, trafo_dim, subnet in reversed(blocks) if inverse else blocks:
             trafo_indices = indices[:trafo_dim]
-            x_trafo = x[:, trafo_indices]
+            x_trafo = x.index_select(1, trafo_indices)
             if self.dims_in > 1:
-                x_cond = x[:, indices[trafo_dim:]]
+                x_cond = x.index_select(1, indices[trafo_dim:])
             else:
                 x_cond = torch.ones_like(x_trafo)
             if c is not None:
@@ -543,8 +547,8 @@ class Flow(nn.Module, Distribution):
 
         if channel_perm is not None:
             channel_perm_inv = torch.argsort(channel_perm)
-            x = x[channel_perm_inv]
-            jac = jac[channel_perm_inv]
+            x = x.index_select(0, channel_perm_inv)
+            jac = jac.index_select(0, channel_perm_inv)
 
         return x, jac
 

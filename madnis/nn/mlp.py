@@ -215,8 +215,8 @@ class StackedMLP(nn.Module):
         for i in range(len(self.weights)):
             if i > 0:
                 x = self.activation(x)
-            w = self.weights[i][chunk_channels]
-            b = self.biases[i][chunk_channels]
+            w = self.weights[i].index_select(0, chunk_channels)
+            b = self.biases[i].index_select(0, chunk_channels)
             x = torch.baddbmm(b[:, None, :], x, w.transpose(1, 2))
         return x
 

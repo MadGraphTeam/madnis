@@ -499,11 +499,13 @@ class Integrator(nn.Module):
                     cwnet_dim -= 1
             cwnet = MLP(cwnet_dim, integrand.channel_count, **cwnet_kwargs)
         if cwnet is None:
-            parameters = flow.parameters()
+            parameters = list(flow.parameters())
         else:
-            parameters = itertools.chain(flow.parameters(), cwnet.parameters())
+            parameters = [*flow.parameters(), *cwnet.parameters()]
         if optimizer is None:
-            self.optimizer = torch.optim.Adam(parameters, learning_rate)
+            # the fused implementation is faster, but not available on all devices
+            fused = all(param.device.type in ("cpu", "cuda") for param in parameters)
+            self.optimizer = torch.optim.Adam(parameters, learning_rate, fused=fused)
         elif isinstance(optimizer, Optimizer):
             self.optimizer = optimizer
         else:

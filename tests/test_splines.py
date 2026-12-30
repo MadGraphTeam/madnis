@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from madnis.nn import rational_quadratic_spline, unconstrained_rational_quadratic_spline
+from madnis.nn.splines import softmax
 
 BINS = 8
 
@@ -68,3 +69,20 @@ def test_unconstrained_spline_outside_bounds():
     y, log_jac = unconstrained_rational_quadratic_spline(x, *params)
     torch.testing.assert_close(y, x)
     torch.testing.assert_close(log_jac, torch.zeros_like(x))
+
+
+def test_softmax():
+    """same result and gradient as in torch, without an overflow for large inputs"""
+    gen = torch.Generator().manual_seed(42)
+    x = 1000 * torch.randn((100, BINS), generator=gen)
+    x[:50] /= 1000
+    weight = torch.randn((100, BINS), generator=gen)
+    results = []
+    for function in (softmax, lambda x: torch.softmax(x, dim=-1)):
+        x_grad = x.clone().requires_grad_()
+        y = function(x_grad)
+        (y * weight).sum().backward()
+        results.append((y.detach(), x_grad.grad))
+    torch.testing.assert_close(*results)
+    # other devices use the implementation in torch
+    assert softmax(x.to("meta")).shape == x.shape

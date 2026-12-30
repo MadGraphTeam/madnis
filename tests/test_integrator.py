@@ -520,6 +520,14 @@ def test_sample_single_channel():
     assert (samples.channels == 1).all()
 
 
+def test_default_optimizer():
+    """Adam updates the parameters of the flow and the channel weight network"""
+    integrator = Integrator(peak, dims=2)
+    trained = [p for g in integrator.optimizer.param_groups for p in g["params"]]
+    assert isinstance(integrator.optimizer, torch.optim.Adam)
+    assert {id(p) for p in trained} == {id(p) for p in integrator.flow.parameters()}
+
+
 def test_custom_optimizer_and_device():
     torch.manual_seed(0)
     integrator = Integrator(

@@ -62,6 +62,44 @@ def unconstrained_rational_quadratic_spline(
     return torch.where(inside, outputs, inputs), torch.where(inside, logabsdet, 0.0)
 
 
+def softmax(x: torch.Tensor) -> torch.Tensor:
+    """
+    Softmax over the last dimension. On CPUs, the implementation in torch is slow if this dimension
+    is small, like for the bins of a spline.
+
+    Args:
+        x: input tensor, shape (..., n)
+    Returns:
+        normalized tensor, shape (..., n)
+    """
+    if x.device.type != "cpu":
+        return F.softmax(x, dim=-1)
+    # the result does not depend on the maximum, it only prevents an overflow
+    x = torch.exp(x - x.detach().amax(dim=-1, keepdim=True))
+    return x / x.sum(dim=-1, keepdim=True)
+
+
+def bin_edges(
+    unnormalized_sizes: torch.Tensor, low: float, high: float, min_size: float
+) -> torch.Tensor:
+    """
+    Computes the bin edges of a spline.
+
+    Args:
+        unnormalized_sizes: unnormalized bin sizes, shape (..., n_bins)
+        low: position of the first bin edge
+        high: position of the last bin edge
+        min_size: minimal bin size
+    Returns:
+        bin edges, shape (..., n_bins + 1)
+    """
+    num_bins = unnormalized_sizes.shape[-1]
+    sizes = min_size + (1 - min_size * num_bins) * softmax(unnormalized_sizes)
+    edges = (high - low) * torch.cumsum(sizes, dim=-1)[..., :-1] + low
+    edges = F.pad(edges, pad=(1, 0), mode="constant", value=low)
+    return F.pad(edges, pad=(0, 1), mode="constant", value=high)
+
+
 def rational_quadratic_spline(
     inputs: torch.Tensor,
     unnormalized_widths: torch.Tensor,
@@ -98,41 +136,30 @@ def rational_quadratic_spline(
         tuple containing the output tensor and the log-Jacobian determinants
         of the transformation, both with shape (..., )
     """
-    num_bins = unnormalized_widths.shape[-1]
-
-    widths = F.softmax(unnormalized_widths, dim=-1)
-    widths = min_bin_width + (1 - min_bin_width * num_bins) * widths
-    cumwidths = (right - left) * torch.cumsum(widths, dim=-1)[..., :-1] + left
-    cumwidths = F.pad(cumwidths, pad=(1, 0), mode="constant", value=left)
-    cumwidths = F.pad(cumwidths, pad=(0, 1), mode="constant", value=right)
-    widths = cumwidths[..., 1:] - cumwidths[..., :-1]
-
-    derivatives = (min_derivative + F.softplus(unnormalized_derivatives)) / (
-        min_derivative + math.log(2)
-    )
-
-    heights = F.softmax(unnormalized_heights, dim=-1)
-    heights = min_bin_height + (1 - min_bin_height * num_bins) * heights
-    cumheights = (top - bottom) * torch.cumsum(heights, dim=-1)[..., :-1] + bottom
-    cumheights = F.pad(cumheights, pad=(1, 0), mode="constant", value=bottom)
-    cumheights = F.pad(cumheights, pad=(0, 1), mode="constant", value=top)
-    heights = cumheights[..., 1:] - cumheights[..., :-1]
+    cumwidths = bin_edges(unnormalized_widths, left, right, min_bin_width)
+    cumheights = bin_edges(unnormalized_heights, bottom, top, min_bin_height)
 
     # only compare to the inner bin edges, so that the index is always between 0 and num_bins - 1
     inner_edges = (cumheights if inverse else cumwidths)[..., 1:-1]
     bin_idx = torch.sum(inputs[..., None] >= inner_edges, dim=-1, keepdim=True)
 
-    input_cumwidths = cumwidths.gather(-1, bin_idx)[..., 0]
-    input_bin_widths = widths.gather(-1, bin_idx)[..., 0]
+    # everything else is only computed for the selected bin
+    def select(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        lower = values.gather(-1, bin_idx).squeeze(-1)
+        upper = values.gather(-1, bin_idx + 1).squeeze(-1)
+        return lower, upper
 
-    input_cumheights = cumheights.gather(-1, bin_idx)[..., 0]
-    delta = heights / widths
-    input_delta = delta.gather(-1, bin_idx)[..., 0]
+    input_cumwidths, next_cumwidths = select(cumwidths)
+    input_cumheights, next_cumheights = select(cumheights)
+    input_bin_widths = next_cumwidths - input_cumwidths
+    input_heights = next_cumheights - input_cumheights
+    input_delta = input_heights / input_bin_widths
 
-    input_derivatives = derivatives.gather(-1, bin_idx)[..., 0]
-    input_derivatives_plus_one = derivatives[..., 1:].gather(-1, bin_idx)[..., 0]
-
-    input_heights = heights.gather(-1, bin_idx)[..., 0]
+    derivative_norm = min_derivative + math.log(2)
+    input_derivatives, input_derivatives_plus_one = [
+        (min_derivative + F.softplus(d)) / derivative_norm
+        for d in select(unnormalized_derivatives)
+    ]
 
     if inverse:
         a = (inputs - input_cumheights) * (
