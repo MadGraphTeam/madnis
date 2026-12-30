@@ -163,8 +163,9 @@ evaluated with the kernels, and the subnets with PyTorch.
 
 On CPUs, large matrix products are left to the library that is also used by PyTorch, i.e. Accelerate on
 macOS and MKL on Intel and AMD processors. The CUDA kernels are compiled when they are used for the first
-time, which takes a few seconds. This needs torch 2.8 or later, but not the CUDA toolkit. For subnets
-with more than 128 hidden nodes, they are only used for the splines. The gradients of the parameters are
+time, which takes a few seconds. This needs torch 2.8 or later, but not the CUDA toolkit. For large
+subnets, i.e. more than 32 hidden nodes, or 64 for batches of up to 16384 samples, they are only used for
+the splines, because the matrix products of PyTorch are faster then. The gradients of the parameters are
 summed in a random order on GPUs, so they can differ by rounding errors when a training is repeated.
 
 The argument ``native`` of the flow controls the use of the kernels:

@@ -25,13 +25,17 @@ SPLINES = {"rqs": "RationalQuadratic", "quadratic": "Quadratic", "affine": "Affi
 DTYPES = {torch.float32: "float", torch.float64: "double"}
 # threads per block for the splines
 BLOCK_SIZE = 256
-# Settings for the kernels in flow.cu: maximal shared memory per thread block in bytes, features that are
-# kept in registers, and samples per partial sum of the gradients
-SHARED_MEMORY = 48 * 1024
+# Settings for the kernels in flow.cu, based on timings on an A100: maximal shared memory per thread block
+# in bytes, features that are kept in registers in the forward and backward pass, and samples per partial
+# sum of the gradients
+SHARED_MEMORY = 64 * 1024
 TILE = 32
+TILE_BACKWARD = 16
 PART = 32
-# maximal number of hidden nodes for these kernels
-FLOW_UNITS = 128
+# These kernels are faster than the matrix products of PyTorch if the size of the hidden layers in bytes is
+# at most FLOW_BYTES for any number of samples, and for twice this size up to FLOW_SAMPLES samples
+FLOW_BYTES = 32 * 4
+FLOW_SAMPLES = 1 << 14
 
 
 @cache
@@ -123,6 +127,7 @@ def flow_constants(
         BUFFER=buffer,
         SAMPLES=samples,
         TILE=TILE,
+        TILE_BACKWARD=TILE_BACKWARD,
         PART=PART,
     )
     lines = [f"constexpr int {name} = {value};" for name, value in scalars.items()]
@@ -314,6 +319,15 @@ def spline_transform_cuda(
     return x_out.reshape(shape), log_jac.reshape(shape[:-1])
 
 
+@cache
+def _shared_memory() -> int:
+    """Maximal shared memory of a thread block. More than 48 kB have to be supported by torch"""
+    from torch.cuda._utils import _CudaKernel
+
+    supported = hasattr(_CudaKernel, "set_shared_memory_config")
+    return SHARED_MEMORY if supported else min(SHARED_MEMORY, 48 * 1024)
+
+
 def _chunks(sizes: list[int], samples: int) -> np.ndarray:
     """
     Distributes the samples to thread blocks, such that all samples in a block are from one channel.
@@ -375,7 +389,8 @@ def _run_flow(function, settings, x, c, params, *tensors):
 def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) -> bool:
     """
     Checks whether the whole flow should be evaluated with one CUDA kernel. This needs the same subnets
-    as the C++ kernels, and is only faster than the matrix products of PyTorch for small subnets.
+    as the C++ kernels, and is only faster than the matrix products of PyTorch for small subnets and
+    batches.
 
     Args:
         flow: the flow
@@ -386,7 +401,8 @@ def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) ->
         return False
     parameters = subnet_parameters(flow)
     weights = parameters[: len(parameters) // 2]
-    return max(weight.shape[-1] for weight in weights) <= FLOW_UNITS
+    size = max(weight.shape[-1] for weight in weights) * x.element_size()
+    return size <= (2 if x.shape[0] <= FLOW_SAMPLES else 1) * FLOW_BYTES
 
 
 def flow_transform_cuda(
@@ -429,7 +445,7 @@ def flow_transform_cuda(
         tuple(flow.trafo_dims),
         tuple(subnet_units(flow, parameters)),
         x.element_size(),
-        SHARED_MEMORY,
+        _shared_memory(),
     )
     chunks = torch.from_numpy(_chunks(channel, constants[1])).to(
         x.device, non_blocking=True

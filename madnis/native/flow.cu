@@ -9,7 +9,7 @@
 //   ALIGNED[b][l]                 whether four weights can be loaded at once
 //   HIDDEN[b][l]                  position of the inputs of layer l in the shared memory
 //   SAMPLES, FEATURES, BUFFER     samples per thread block, and layout of the shared memory
-//   TILE, PART                    see dense_tile and weight_gradients
+//   TILE, TILE_BACKWARD, PART     see dense_tile, dense_backward_tile and weight_gradients
 //
 // A thread block evaluates a chunk of samples from the same channel, with one thread per sample. The
 // arrays in the shared memory have the shape (feature, SAMPLES). There, "hidden" contains the inputs
@@ -54,6 +54,8 @@ MADNIS_FUNC void dense(int n_out, bool activation, const T* w, const T* b, const
     if constexpr (REST > 0) dense_tile<T, REST, N_IN, ALIGNED>(n_out, N_IN - REST, activation, w, b, x, y);
 }
 
+// Contribution of the outputs start, ..., start + WIDTH - 1 to the gradient of the inputs, see
+// dense_backward
 template <class T, int WIDTH, int N_IN, bool ALIGNED>
 MADNIS_NOINLINE void dense_backward_tile(
     int n_out, int start, bool activation, const T* w, const T* gy, const T* x, T* gx
@@ -89,9 +91,9 @@ MADNIS_NOINLINE void dense_backward_tile(
 // If activation is true, x is the output of an activation function, and gx the gradient of its input
 template <class T, int N_OUT, int N_IN, bool ALIGNED>
 MADNIS_FUNC void dense_backward(bool activation, const T* w, const T* gy, const T* x, T* gx) {
-    constexpr int REST = N_OUT % config::TILE;
-    for (int start = 0; start + config::TILE <= N_OUT; start += config::TILE)
-        dense_backward_tile<T, config::TILE, N_IN, ALIGNED>(N_OUT, start, activation, w, gy, x, gx);
+    constexpr int REST = N_OUT % config::TILE_BACKWARD;
+    for (int start = 0; start + config::TILE_BACKWARD <= N_OUT; start += config::TILE_BACKWARD)
+        dense_backward_tile<T, config::TILE_BACKWARD, N_IN, ALIGNED>(N_OUT, start, activation, w, gy, x, gx);
     if constexpr (REST > 0)
         dense_backward_tile<T, REST, N_IN, ALIGNED>(N_OUT, N_OUT - REST, activation, w, gy, x, gx);
 }

@@ -482,6 +482,12 @@ def test_supports_flow_cuda():
     x = torch.rand((10, 2))
     assert supports_flow_cuda(Flow(2), x, None)
     assert not supports_flow_cuda(Flow(2, units=300), x, None)
+    # only for small batches
+    large = torch.rand((20000, 2))
+    assert supports_flow_cuda(Flow(2), large, None)
+    assert supports_flow_cuda(Flow(2, units=64), x, None)
+    assert not supports_flow_cuda(Flow(2, units=64), large, None)
+    assert not supports_flow_cuda(Flow(2).double(), large.double(), None)
     assert not supports_flow_cuda(Flow(2, activation=nn.ELU), x, None)
 
 
