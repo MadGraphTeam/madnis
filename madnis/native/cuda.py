@@ -38,6 +38,16 @@ def kernel_name(
     return f"{function}<{scalar}, {transform}, {bins}, {str(inverse).lower()}>"
 
 
+@cache
+def nvrtc_library() -> ctypes.CDLL:
+    """NVRTC library that is installed together with torch. Older torch versions do not find it"""
+    from torch.cuda._utils import _get_nvrtc_library
+
+    folder = Path(torch.__file__).parents[1] / "nvidia"
+    paths = sorted(folder.glob("*/lib/libnvrtc.so.*"))
+    return ctypes.CDLL(str(paths[0])) if paths else _get_nvrtc_library()
+
+
 def compile_kernel(source: str, name: str, architecture: str) -> tuple[bytes, str]:
     """
     Compiles a kernel with NVRTC, which is part of the CUDA versions of torch. This needs neither
@@ -50,9 +60,7 @@ def compile_kernel(source: str, name: str, architecture: str) -> tuple[bytes, st
     Returns:
         tuple with the binary code and the name of the kernel in this code
     """
-    from torch.cuda._utils import _get_nvrtc_library
-
-    nvrtc = _get_nvrtc_library()
+    nvrtc = nvrtc_library()
     program = ctypes.c_void_p()
     options = [f"--gpu-architecture={architecture}", "--std=c++17"]
     c_options = (ctypes.c_char_p * len(options))(*(o.encode() for o in options))

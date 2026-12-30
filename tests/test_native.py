@@ -17,7 +17,12 @@ import madnis.native.cpu
 import madnis.native.cuda
 from madnis.native import cpu_library, spline_transform_cpu, spline_transform_cuda
 from madnis.native.cpu import _gemm
-from madnis.native.cuda import compile_kernel, kernel_name, kernel_source
+from madnis.native.cuda import (
+    compile_kernel,
+    kernel_name,
+    kernel_source,
+    nvrtc_library,
+)
 from madnis.nn import Flow
 from madnis.nn.flow import SPLINE_PARAMS, spline_transform
 
@@ -86,7 +91,8 @@ def evaluate(flow, x, c, channel, inverse):
     y, jac = flow.transform(x, c=c, channel=channel, inverse=inverse)
     generator = torch.Generator().manual_seed(1)
     weights = [
-        torch.randn(t.shape, generator=generator, dtype=t.dtype) for t in (y, jac)
+        torch.randn(t.shape, generator=generator, dtype=t.dtype).to(t.device)
+        for t in (y, jac)
     ]
     loss = (y * weights[0]).sum() + (jac * weights[1]).sum()
     return y, jac, *torch.autograd.grad(loss, [*inputs, *flow.parameters()])
@@ -387,8 +393,8 @@ def test_cuda_flow(cuda_on_cpu, monkeypatch):
 def test_cuda_compilation():
     """the kernels can be compiled for GPUs. This does not need a GPU, but the NVRTC library"""
     try:
-        torch.cuda._utils._get_nvrtc_library()
-    except (AttributeError, OSError):
+        nvrtc_library()
+    except (ImportError, OSError):
         pytest.skip("no NVRTC library")
     source = kernel_source(BOUNDS[0])
     for spline, function in itertools.product(
@@ -403,14 +409,12 @@ def test_cuda_compilation():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("spline", SPLINE_PARAMS)
-def test_gpu(spline):
-    flows = [f.cuda() for f in make_flows(channels=CHANNELS, spline=spline)]
-    x = torch.rand((1000, 3), dtype=torch.float64, device="cuda")
-    channel = torch.randint(0, CHANNELS, (1000,), device="cuda")
-    for inverse in (False, True):
-        results = []
-        for flow in flows:
-            y, jac = flow.transform(x, channel=channel, inverse=inverse)
-            grads = torch.autograd.grad(y.sum() + jac.sum(), list(flow.parameters()))
-            results.append((y, jac, *grads))
-        torch.testing.assert_close(*results, rtol=1e-7, atol=1e-8)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("n", [0, 1, 1000, 20000])
+def test_gpu(spline, dtype, n):
+    flows = make_flows(dtype, channels=CHANNELS, spline=spline, dims_c=2)
+    x, c = random_input(flows[0], n, dtype)
+    channel = torch.randint(0, CHANNELS, (n,))
+    flows = [flow.cuda() for flow in flows]
+    tolerance = 1e-7 if dtype == torch.float64 else 2e-3
+    assert_same_results(flows, x.cuda(), c.cuda(), channel.cuda(), tolerance)
