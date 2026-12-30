@@ -1,4 +1,5 @@
 import ctypes
+import sys
 from ctypes import POINTER, c_double, c_int32, c_int64, c_void_p
 from functools import cache
 from itertools import accumulate
@@ -16,6 +17,8 @@ SPLINES = {"rqs": 0, "quadratic": 1, "affine": 2}
 DTYPES = {torch.float32: "float32", torch.float64: "float64"}
 # versions of the library for different instruction sets, starting with the fastest one
 VERSIONS = ("avx512", "avx2", "base")
+# minimal number of multiplications in a matrix product to use BLAS instead of the own kernel
+GEMM_MIN = 1 << 15
 
 
 class FlowDescription(ctypes.Structure):
@@ -36,6 +39,8 @@ class FlowDescription(ctypes.Structure):
         ("grad_weights", POINTER(c_void_p)),
         ("grad_biases", POINTER(c_void_p)),
         ("gomp", c_void_p),
+        ("gemm", c_void_p),
+        ("gemm_min", c_int64),
     ]
 
 
@@ -63,6 +68,25 @@ def _gomp_parallel() -> int | None:
     """Address of the OpenMP function that runs a function with the threads used by torch"""
     function = getattr(ctypes.CDLL(None), "GOMP_parallel", None)
     return None if function is None else ctypes.cast(function, c_void_p).value
+
+
+@cache
+def _gemm(dtype: torch.dtype) -> int | None:
+    """
+    Address of the matrix product from the BLAS library used by torch. On Apple chips, only the
+    Accelerate library can use the matrix unit.
+    """
+    name = {torch.float32: "sgemm_", torch.float64: "dgemm_"}[dtype]
+    if sys.platform == "darwin":
+        path = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+    elif torch.backends.mkl.is_available():
+        path = str(Path(torch.__file__).parent / "lib" / "libtorch_cpu.so")
+    else:
+        return None
+    try:
+        return ctypes.cast(getattr(ctypes.CDLL(path), name), c_void_p).value
+    except (OSError, AttributeError):
+        return None
 
 
 def _pointers(tensors: list[torch.Tensor]) -> ctypes.Array:
@@ -146,6 +170,7 @@ def _describe(
     trafo_dims: list[int],
     units: list[int],
     layers: int,
+    dtype: torch.dtype,
 ) -> FlowDescription:
     return FlowDescription(
         spline=SPLINES[spline],
@@ -167,6 +192,8 @@ def _describe(
         trafo_dims=(c_int32 * len(trafo_dims))(*trafo_dims),
         units=(c_int32 * len(units))(*units),
         gomp=_gomp_parallel(),
+        gemm=_gemm(dtype),
+        gemm_min=GEMM_MIN,
     )
 
 
@@ -297,6 +324,7 @@ def flow_transform_cpu(
         flow.trafo_dims,
         units,
         layers,
+        x.dtype,
     )
     x = x.contiguous()
     c = None if c is None else c.contiguous()
@@ -359,7 +387,7 @@ def spline_transform_cpu(
     # a block without subnet, where the network output is the input of the first layer
     description = _describe(
         *(spline, bins, inverse, bounds, dims, 0, 0.0, 1),
-        *(list(range(dims)), [dims], [features, features], 1),
+        *(list(range(dims)), [dims], [features, features], 1, x_trafo.dtype),
     )
     x_out, log_jac = _SplineFunction.apply(
         description,

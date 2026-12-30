@@ -5,6 +5,7 @@ import itertools
 import re
 import shutil
 import subprocess
+import sys
 from functools import cache
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ import torch.nn as nn
 import madnis.native.cpu
 import madnis.native.cuda
 from madnis.native import cpu_library, spline_transform_cpu, spline_transform_cuda
+from madnis.native.cpu import _gemm
 from madnis.native.cuda import compile_kernel, kernel_name, kernel_source
 from madnis.nn import Flow
 from madnis.nn.flow import SPLINE_PARAMS, spline_transform
@@ -177,12 +179,39 @@ def test_instruction_sets(version, dtype, spline, monkeypatch):
 
 
 @needs_library
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("gemm_min", [1, 1 << 62])
+def test_gemm(dtype, gemm_min, monkeypatch):
+    """the matrix products from BLAS and from the kernels agree with PyTorch"""
+    monkeypatch.setattr(madnis.native.cpu, "GEMM_MIN", gemm_min)
+    flows = make_flows(dtype, channels=CHANNELS, units=40, dims_c=2)
+    x, c = random_input(flows[0], 700, dtype)
+    channel = torch.randint(0, CHANNELS, (700,))
+    assert_same_results(flows, x, c, channel, 1e-7 if dtype == torch.float64 else 2e-3)
+
+
+def test_gemm_library(monkeypatch):
+    if sys.platform == "darwin" or torch.backends.mkl.is_available():
+        assert _gemm(torch.float32) and _gemm(torch.float64)
+
+    def no_library(path):
+        raise OSError(path)
+
+    monkeypatch.setattr(ctypes, "CDLL", no_library)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert _gemm.__wrapped__(torch.float64) is None
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(torch.backends.mkl, "is_available", lambda: False)
+    assert _gemm.__wrapped__(torch.float64) is None
+
+
+@needs_library
 @pytest.mark.parametrize("openmp", [True, False])
 def test_threads(openmp, monkeypatch):
     """the gradients agree for a different number of threads and are reproducible"""
     if not openmp:
         monkeypatch.setattr(madnis.native.cpu, "_gomp_parallel", lambda: None)
-    _, flow = make_flows()
+    _, flow = make_flows(units=40)
     x, c = random_input(flow, 5000)
     threads = torch.get_num_threads()
     try:

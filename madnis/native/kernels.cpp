@@ -147,6 +147,12 @@ constexpr int CHUNK = 256; // samples per chunk
 constexpr int MIN_PART = 512; // minimal number of samples to split up a channel between threads
 
 extern "C" typedef void (*GompParallel)(void (*)(void*), void*, unsigned, unsigned);
+// matrix product from BLAS, c = alpha op(a) op(b) + beta c for arrays in column-major order
+template <class T>
+using Gemm = void (*)(
+    const char* trans_a, const char* trans_b, const int* m, const int* n, const int* k, const T* alpha,
+    const T* a, const int* lda, const T* b, const int* ldb, const T* beta, T* c, const int* ldc
+);
 
 // Calls func(i) for all i < n with several threads. If torch uses OpenMP, its threads are used.
 template <class Func> void parallel(int threads, int64_t n, GompParallel gomp, const Func& func) {
@@ -302,6 +308,8 @@ struct MadnisFlow {
     void* const* grad_weights;
     void* const* grad_biases;
     GompParallel gomp;
+    void* gemm;       // BLAS function sgemm_ or dgemm_, or null
+    int64_t gemm_min; // minimal number of multiplications in a matrix product to use it
 };
 
 namespace {
@@ -338,6 +346,37 @@ template <class T, class Spline> struct Evaluation {
     const int32_t* units(int k) const { return flow.units + k * (flow.layers + 1); }
     const int64_t* indices(int k) const { return flow.indices + k * flow.dims; }
     int step(int i) const { return flow.inverse ? flow.blocks - 1 - i : i; }
+
+    // Large matrix products are left to BLAS. For BLAS, the work arrays are matrices (sample, feature)
+    bool use_gemm(int n_out, int n_in, int m) const {
+        return flow.gemm && std::min(n_out, n_in) >= 8 && int64_t(n_out) * n_in * m >= flow.gemm_min;
+    }
+    // y = w x + b for the weights w(n_out, n_in), or y = w^T x for w(n_in, n_out) and transposed = true
+    void multiply(int n_out, int n_in, int vectors, const T* w, bool transposed, const T* b, const T* x, T* y) const {
+        const int m = vectors * W, stride = STRIDE;
+        if (!use_gemm(n_out, n_in, m)) {
+            M::multiply(n_out, n_in, vectors, w, transposed ? 1 : n_in, transposed ? n_out : 1, b, x, stride, y, stride);
+            return;
+        }
+        if (b)
+            for (int o = 0; o < n_out; ++o) std::fill_n(y + std::ptrdiff_t(o) * stride, m, b[o]);
+        const T one = 1, beta = b ? 1 : 0;
+        const int* ldw = transposed ? &n_out : &n_in;
+        reinterpret_cast<Gemm<T>>(flow.gemm)(
+            "N", transposed ? "T" : "N", &m, &n_out, &n_in, &one, x, &stride, w, ldw, &beta, y, &stride
+        );
+    }
+    // g += y x^T
+    void outer(int n_out, int n_in, int m, const T* y, const T* x, T* g, T* buffer) const {
+        const int stride = STRIDE;
+        const T one = 1;
+        if (use_gemm(n_out, n_in, m))
+            reinterpret_cast<Gemm<T>>(flow.gemm)(
+                "T", "N", &n_in, &n_out, &m, &one, x, &stride, y, &stride, &one, g, &n_in
+            );
+        else
+            M::outer(n_out, n_in, m, y, x, g, buffer);
+    }
 
     // the memory of the blocks is shared if there is no backward pass
     Buffers buffers(bool backward) const {
@@ -458,7 +497,7 @@ template <class T, class Spline> struct Evaluation {
             for (int l = 0; l < flow.layers; ++l) {
                 const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + channel * n[l + 1] * n[l];
                 const T* bias = static_cast<const T*>(flow.biases[k * flow.layers + l]) + channel * n[l + 1];
-                M::multiply(n[l + 1], n[l], vectors, w, n[l], 1, bias, block.h[l], STRIDE, block.h[l + 1], STRIDE);
+                multiply(n[l + 1], n[l], vectors, w, false, bias, block.h[l], block.h[l + 1]);
                 if (l < flow.layers - 1) activate(n[l + 1], vectors, block.h[l + 1]);
             }
             spline_forward(n_trafo, indices(k), vectors, block.h[flow.layers], block, b);
@@ -481,10 +520,10 @@ template <class T, class Spline> struct Evaluation {
                     for (int v = 0; v < vectors; ++v) sum += M::load(g + std::ptrdiff_t(o) * STRIDE + v * W);
                     grad[o] += M::sum(sum);
                 }
-                M::outer(n[l + 1], n[l], m, g, block.h[l], gw[k * flow.layers + l], b.outer);
+                outer(n[l + 1], n[l], m, g, block.h[l], gw[k * flow.layers + l], b.outer);
                 if (l == 0 && i == 0 && !need_input) return;
                 const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + channel * n[l + 1] * n[l];
-                M::multiply(n[l], n[l + 1], vectors, w, 1, n[l], nullptr, g, STRIDE, next, STRIDE);
+                multiply(n[l], n[l + 1], vectors, w, true, nullptr, g, next);
                 std::swap(g, next);
                 if (l > 0)
                     for (int o = 0; o < n[l]; ++o)

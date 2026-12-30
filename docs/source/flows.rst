@@ -158,8 +158,9 @@ Speed
 -----
 
 On CPUs, the flows are evaluated with C++ kernels, see :doc:`installation`. They support subnets with
-ReLU or leaky ReLU activation. For other subnets, only the splines are evaluated with C++. The
-argument ``native`` of the flow controls the use of the kernels:
+ReLU or leaky ReLU activation. For other subnets, only the splines are evaluated with C++. Large
+matrix products are left to the library that is also used by PyTorch, i.e. Accelerate on macOS and MKL
+on Intel and AMD processors. The argument ``native`` of the flow controls the use of the kernels:
 
 - ``native=None`` is the default. It uses the C++ kernels if they are available.
 - ``native=True`` also uses CUDA kernels for the splines if the flow is evaluated on a GPU. They are
