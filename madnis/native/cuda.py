@@ -25,10 +25,10 @@ SPLINES = {"rqs": "RationalQuadratic", "quadratic": "Quadratic", "affine": "Affi
 DTYPES = {torch.float32: "float", torch.float64: "double"}
 # threads per block for the splines
 BLOCK_SIZE = 256
-# Settings for the kernels in flow.cu: threads per thread block, largest number of samples per block,
-# preferred size of the shared memory in bytes, transformed components that are evaluated at once, and size
-# of the part of a weight matrix in the shared memory. They only change the speed
-THREADS = 128
+# Settings for the kernels in flow.cu, based on timings on an A100: largest number of threads and samples
+# per thread block, preferred size of the shared memory in bytes, transformed components that are evaluated
+# at once, and size of the part of a weight matrix in the shared memory. They only change the speed
+THREADS = 256
 SAMPLES = 128
 SHARED_MEMORY = 64 * 1024
 GROUP = 2
@@ -36,8 +36,8 @@ TILE_ROWS = 128
 TILE_STEPS = 32
 # memory for partial sums of the gradients in bytes
 GRADIENT_MEMORY = 1 << 29
-# maximal number of hidden nodes
-FLOW_UNITS = 1024
+# maximal size of the hidden layers in bytes. The matrix products of PyTorch are faster for larger ones
+FLOW_BYTES = 128 * 4
 
 
 @cache
@@ -69,6 +69,7 @@ class FlowCode(NamedTuple):
     Attributes:
         constants: CUDA code with the constants for the kernels in flow.cu
         samples: number of samples per thread block
+        threads: number of threads per thread block
         blocks: number of coupling blocks
         params: number of parameters for one channel
         forward: shared memory for the forward pass in bytes
@@ -77,6 +78,7 @@ class FlowCode(NamedTuple):
 
     constants: str
     samples: int
+    threads: int
     blocks: int
     params: int
     forward: int
@@ -141,6 +143,9 @@ def flow_code(
         samples //= 2
     while samples > 4 and layout(samples)[2] > max_shared_memory:
         samples //= 2
+    # every thread computes 4 x 4 numbers in the matrix products of the hidden layers
+    rows = round_up(min(TILE_ROWS, max(inputs[1:], default=TILE_ROWS)))
+    threads = min(THREADS, max(128, rows // 4 * samples // 4))
     positions, forward, backward = layout(samples)
     positions["HIDDEN"] = [0, *accumulate(hidden[:-1])]
 
@@ -156,7 +161,7 @@ def flow_code(
         return [values[i : i + layers] for i in range(0, len(values), layers)]
 
     scalars = dict(DIMS=dims, DIMS_C=dims_c, BLOCKS=blocks, LAYERS=layers)
-    scalars |= dict(PARAMS=offsets[-1], SAMPLES=samples, THREADS=THREADS, GROUP=group)
+    scalars |= dict(PARAMS=offsets[-1], SAMPLES=samples, THREADS=threads, GROUP=group)
     scalars |= dict(TILE_ROWS=tile_rows, TILE_STEPS=TILE_STEPS)
     vectors = dict(TRAFO=trafo_dims, OFFSETS=offsets, HIDDEN=positions.pop("HIDDEN"))
     lines = [f"constexpr double SLOPE = {slope!r};"]
@@ -171,7 +176,10 @@ def flow_code(
         array("WEIGHTS", split(offsets[: blocks * layers])),
         array("BIASES", split(offsets[blocks * layers : -1])),
     ]
-    return FlowCode("\n".join(lines), samples, blocks, offsets[-1], forward, backward)
+    constants = "\n".join(lines)
+    return FlowCode(
+        constants, samples, threads, blocks, offsets[-1], forward, backward
+    )
 
 
 def kernel_name(
@@ -413,7 +421,7 @@ class _FlowKernels:
         kernel = load_kernel(self.source, name, self.device, shared_memory)
         # pointers that are not used by the kernel must still be valid arguments
         order = (1, chunks) if self.order is None else (0, self.order)
-        kernel(len(chunks), THREADS, chunks, *order, len(self.sizes), *args)
+        kernel(len(chunks), self.code.threads, chunks, *order, len(self.sizes), *args)
 
     def forward(self, params, x, c, inputs):
         """
@@ -452,7 +460,7 @@ class _FlowKernels:
         # Every thread block sums up the gradients of several chunks in its own memory. There are not
         # more blocks than the GPU can run at once, or than fit into the memory limit
         samples, bytes_per_block = self.code.samples, self.code.params * params.element_size()
-        n_blocks = self.processors * max(1, min(2048 // THREADS, 160 * 1024 // self.code.backward))
+        n_blocks = self.processors * max(1, min(2048 // self.code.threads, 160 * 1024 // self.code.backward))
         n_blocks = min(n_blocks, max(self.processors, GRADIENT_MEMORY // bytes_per_block))
         n_chunks = sum(-(-size // samples) for size in self.sizes)
         chunks = _chunks(self.sizes, samples * -(-n_chunks // n_blocks))
@@ -496,8 +504,8 @@ class _FlowFunction(torch.autograd.Function):
 
 def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) -> bool:
     """
-    Checks whether the whole flow can be evaluated with one CUDA kernel. This needs the same subnets as
-    the C++ kernels, and the hidden layers of at least four samples have to fit into the shared memory.
+    Checks whether the whole flow should be evaluated with one CUDA kernel. This needs the same subnets as
+    the C++ kernels, and small hidden layers. It does not depend on the number of samples.
 
     Args:
         flow: the flow
@@ -508,7 +516,8 @@ def supports_flow_cuda(flow: "Flow", x: torch.Tensor, c: torch.Tensor | None) ->
         return False
     parameters = subnet_parameters(flow)
     weights = parameters[: len(parameters) // 2]
-    return max(weight.shape[-1] for weight in weights) <= FLOW_UNITS
+    units = max(weight.shape[-1] for weight in weights)
+    return units * x.element_size() <= FLOW_BYTES
 
 
 def flow_transform_cuda(

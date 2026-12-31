@@ -33,7 +33,7 @@ MADNIS_FUNC int smaller(int a, int b) { return a < b ? a : b; }
 // copied to the shared memory. Then, every thread computes 4 x 4 numbers at a time
 template <class T>
 MADNIS_NOINLINE void multiply(
-    int thread, int samples, int rows, int steps, const T* w, int stride, bool transposed, const T* b,
+    int thread, int rows, int steps, const T* w, int stride, bool transposed, const T* b,
     bool add, bool activation, const T* x, T* y, T* tile
 ) {
     constexpr int R = config::TILE_ROWS, S = config::SAMPLES;
@@ -59,8 +59,8 @@ MADNIS_NOINLINE void multiply(
                 }
             }
             __syncthreads();
-            MADNIS_SHARE(i, tiles * (samples / 4)) {
-                const int row = i / (samples / 4) * 4, sample = i % (samples / 4) * 4;
+            MADNIS_SHARE(i, tiles * (S / 4)) {
+                const int row = i / (S / 4) * 4, sample = i % (S / 4) * 4;
                 T v[16];
                 MADNIS_UNROLL for (int j = 0; j < 16; ++j) v[j] = T(0);
                 for (int k = 0; k < n_steps; ++k) {
@@ -89,7 +89,7 @@ MADNIS_NOINLINE void multiply(
 // output and its input x. If first is true, they replace the content of grad_w and grad_b
 template <class T>
 MADNIS_NOINLINE void weight_gradients(
-    int thread, int samples, int n_out, int n_in, bool first, const T* g, const T* x, T* grad_w, T* grad_b
+    int thread, int n_out, int n_in, bool first, const T* g, const T* x, T* grad_w, T* grad_b
 ) {
     constexpr int S = config::SAMPLES;
     const int tiles = (n_in + 3) / 4;
@@ -97,7 +97,7 @@ MADNIS_NOINLINE void weight_gradients(
         const int row = i / tiles * 4, column = i % tiles * 4;
         T sum[16];
         MADNIS_UNROLL for (int j = 0; j < 16; ++j) sum[j] = T(0);
-        for (int s = 0; s < samples; s += 4) {
+        for (int s = 0; s < S; s += 4) {
             T a[16], h[16];
             MADNIS_UNROLL for (int j = 0; j < 4; ++j) {
                 load4(g + (row + j) * S + s, a + 4 * j);
@@ -114,7 +114,7 @@ MADNIS_NOINLINE void weight_gradients(
     }
     MADNIS_SHARE(o, n_out) {
         T sum = 0;
-        for (int s = 0; s < samples; ++s) sum += g[o * S + s];
+        for (int s = 0; s < S; ++s) sum += g[o * S + s];
         grad_b[o] = first ? sum : grad_b[o] + sum;
     }
 }
@@ -156,9 +156,9 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
     const T *params, *c;
     T* shared;
     const long long* order;
-    // position of the current samples, their number, and the same rounded up to a multiple of 4. The
-    // additional samples are zero, and so are their gradients
-    int begin, count, samples;
+    // Position and number of the current samples. If there are less than S, the other ones are zero, and
+    // so are their gradients
+    int begin, count;
 
     MADNIS_FUNC T* array(int position) const { return shared + position * S; }
     MADNIS_FUNC long long index(int s) const { return order ? order[begin + s] : begin + s; }
@@ -174,19 +174,18 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
     MADNIS_FUNC void select(int first, int end) {
         begin = first;
         count = smaller(S, end - first);
-        samples = (count + 3) / 4 * 4;
     }
 
     // copies numbers for all samples to the shared memory, or back
     MADNIS_FUNC void load(int size, const T* data, int stride, T* out) const {
-        MADNIS_SHARE(i, size * samples) {
-            const int s = i % samples, k = i / samples;
+        MADNIS_SHARE(i, size * S) {
+            const int s = i % S, k = i / S;
             out[k * S + s] = s < count ? data[index(s) * stride + k] : T(0);
         }
     }
     MADNIS_FUNC void store(int size, const T* in, T* data, int stride) const {
-        MADNIS_SHARE(i, size * samples) {
-            const int s = i % samples, k = i / samples;
+        MADNIS_SHARE(i, size * S) {
+            const int s = i % S, k = i / S;
             if (s < count) data[index(s) * stride + k] = in[k * S + s];
         }
     }
@@ -197,7 +196,7 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
         constexpr madnis::Bounds<T> bounds = MADNIS_BOUNDS;
         const T* x = array(config::X);
         T* h = array(config::HIDDEN[0]);
-        MADNIS_SHARE(s, samples) {
+        MADNIS_SHARE(s, S) {
             bool inside = true;
             for (int j = 0; j < trafo; ++j) {
                 const T v = x[config::INDICES[b][j] * S + s];
@@ -205,14 +204,14 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
             }
             array(config::INSIDE)[s] = T(inside);
         }
-        MADNIS_SHARE(i, condition * samples) {
-            const int s = i % samples, k = i / samples;
+        MADNIS_SHARE(i, condition * S) {
+            const int s = i % S, k = i / S;
             h[k * S + s] = config::DIMS > 1 ? x[config::INDICES[b][trafo + k] * S + s] : T(1);
         }
         load(config::DIMS_C, c, config::DIMS_C, h + condition * S);
         for (int l = 0; l < config::LAYERS - 1; ++l)
             multiply<T>(
-                thread, samples, config::UNITS[b][l + 1], config::UNITS[b][l], weights(b, l), config::UNITS[b][l],
+                thread, config::UNITS[b][l + 1], config::UNITS[b][l], weights(b, l), config::UNITS[b][l],
                 false, biases(b, l), false, true, array(config::HIDDEN[l]), array(config::HIDDEN[l + 1]),
                 array(config::TILE)
             );
@@ -223,7 +222,7 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
         constexpr int L = config::LAYERS - 1;
         const int n_in = config::UNITS[b][L], row = first * N_PARAMS;
         multiply<T>(
-            thread, samples, n * N_PARAMS, n_in, weights(b, L) + row * n_in, n_in, false, biases(b, L) + row,
+            thread, n * N_PARAMS, n_in, weights(b, L) + row * n_in, n_in, false, biases(b, L) + row,
             false, false, array(config::HIDDEN[L]), array(config::OUTPUT), array(config::TILE)
         );
     }
@@ -234,8 +233,8 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
         for (int first = 0; first < config::TRAFO[b]; first += config::GROUP) {
             const int n = smaller(config::GROUP, config::TRAFO[b] - first);
             last_layer(b, first, n);
-            MADNIS_SHARE(i, n * samples) {
-                const int s = i % samples, j = i / samples;
+            MADNIS_SHARE(i, n * S) {
+                const int s = i % S, j = i / S;
                 if (array(config::INSIDE)[s] == T(0)) continue;
                 T* x = array(config::X) + config::INDICES[b][first + j] * S + s;
                 array(config::LOGDET)[(first + j) * S + s] += transform_component<T, Spline, BINS, INVERSE>(
@@ -256,8 +255,8 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
         for (int first = 0; first < trafo; first += config::GROUP) {
             const int n = smaller(config::GROUP, trafo - first), row = first * N_PARAMS;
             last_layer(b, first, n);
-            MADNIS_SHARE(i, n * samples) {
-                const int s = i % samples, j = i / samples, k = config::INDICES[b][first + j] * S + s;
+            MADNIS_SHARE(i, n * S) {
+                const int s = i % S, j = i / S, k = config::INDICES[b][first + j] * S + s;
                 T* p = output + j * N_PARAMS * S + s;
                 if (s < count && array(config::INSIDE)[s] != T(0)) {
                     grad_x[k] = transform_component_backward<T, Spline, BINS, INVERSE>(
@@ -269,11 +268,11 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
             }
             __syncthreads();
             weight_gradients<T>(
-                thread, samples, n * N_PARAMS, n_last, replace, output, array(config::HIDDEN[L]),
+                thread, n * N_PARAMS, n_last, replace, output, array(config::HIDDEN[L]),
                 grads + config::WEIGHTS[b][L] + row * n_last, grads + config::BIASES[b][L] + row
             );
             multiply<T>(
-                thread, samples, n_last, n * N_PARAMS, weights(b, L) + row * n_last, n_last, true, nullptr,
+                thread, n_last, n * N_PARAMS, weights(b, L) + row * n_last, n_last, true, nullptr,
                 first > 0, false, output, g, array(config::TILE)
             );
         }
@@ -282,28 +281,28 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
             // anymore after the first step, so it is used for the next gradient
             const int n_in = config::UNITS[b][l], n_out = config::UNITS[b][l + 1];
             T* h = array(config::HIDDEN[l + 1]);
-            MADNIS_SHARE(i, n_out * samples) {
-                const int k = i / samples * S + i % samples;
+            MADNIS_SHARE(i, n_out * S) {
+                const int k = i / S * S + i % S;
                 if (!(h[k] > T(0))) g[k] *= T(config::SLOPE);
             }
             __syncthreads();
             weight_gradients<T>(
-                thread, samples, n_out, n_in, replace, g, array(config::HIDDEN[l]),
+                thread, n_out, n_in, replace, g, array(config::HIDDEN[l]),
                 grads + config::WEIGHTS[b][l], grads + config::BIASES[b][l]
             );
             multiply<T>(
-                thread, samples, n_in, n_out, weights(b, l), n_in, true, nullptr, false, false, g, h,
+                thread, n_in, n_out, weights(b, l), n_in, true, nullptr, false, false, g, h,
                 array(config::TILE)
             );
             g = h;
         }
         const int condition = config::DIMS > 1 ? config::DIMS - trafo : 1;
-        MADNIS_SHARE(i, (config::DIMS - trafo) * samples) {
-            const int s = i % samples, k = i / samples;
+        MADNIS_SHARE(i, (config::DIMS - trafo) * S) {
+            const int s = i % S, k = i / S;
             grad_x[config::INDICES[b][trafo + k] * S + s] += g[k * S + s];
         }
-        MADNIS_SHARE(i, config::DIMS_C * samples) {
-            const int k = i / samples * S + i % samples;
+        MADNIS_SHARE(i, config::DIMS_C * S) {
+            const int k = i / S * S + i % S;
             array(config::GRAD_C)[k] += g[condition * S + k];
         }
         __syncthreads();

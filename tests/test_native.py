@@ -65,8 +65,8 @@ class PowerMap(nn.Module):
         return x**power, (torch.log(power) + (power - 1) * torch.log(x)).sum(dim=1)
 
 
-def make_flows(dtype=torch.float64, **kwargs):
-    """Returns the same flow with and without native kernels"""
+def make_flows(dtype=torch.float64, noise=0.3, **kwargs):
+    """Returns the same flow with and without native kernels, with random numbers added to all weights"""
     kwargs = dict(dims_in=3, units=12, layers=3, bins=6) | kwargs
     flows = []
     for native in (False, True):
@@ -74,7 +74,7 @@ def make_flows(dtype=torch.float64, **kwargs):
         flow = Flow(**kwargs, native=native).to(dtype)
         with torch.no_grad():
             for param in flow.subnets.parameters():
-                param.add_(0.3 * torch.randn_like(param))
+                param.add_(noise * torch.randn_like(param))
         flows.append(flow)
     return flows
 
@@ -101,12 +101,21 @@ def evaluate(flow, x, c, channel, inverse):
     return y, jac, *torch.autograd.grad(loss, [*inputs, *flow.parameters()])
 
 
-def assert_same_results(flows, x, c, channel, rtol=1e-7):
+def assert_same_results(flows, x, c, channel, rtol=1e-7, average=False):
+    """
+    Compares the results and gradients of two flows. With average, only the mean deviation of the gradients
+    is tested. They are not continuous where a node is activated or at the edges of the bins, so for many
+    samples, there are always some with large deviations because of rounding errors.
+    """
     for inverse in (False, True):
         results = [evaluate(flow, x, c, channel, inverse) for flow in flows]
-        for expected, result in zip(*results):
-            atol = rtol * max(1.0, expected.abs().max().item() if len(x) > 0 else 0.0)
-            torch.testing.assert_close(result, expected, rtol=0.0, atol=atol)
+        for i, (expected, result) in enumerate(zip(*results)):
+            if average and i >= 2:
+                deviation = (result - expected).abs().mean()
+                assert deviation <= 10 * rtol * expected.abs().mean()
+            else:
+                atol = rtol * max(1.0, expected.abs().max().item() if len(x) > 0 else 0.0)
+                torch.testing.assert_close(result, expected, rtol=0.0, atol=atol)
 
 
 FLOWS = {
@@ -487,7 +496,9 @@ def test_cuda_flow(name, cuda_on_cpu, monkeypatch):
 def test_supports_flow_cuda():
     x = torch.rand((10, 2))
     assert supports_flow_cuda(Flow(2), x, None)
-    assert not supports_flow_cuda(Flow(2, units=2000), x, None)
+    assert supports_flow_cuda(Flow(2, units=128), x, None)
+    assert not supports_flow_cuda(Flow(2, units=200), x, None)
+    assert not supports_flow_cuda(Flow(2, units=128).double(), x.double(), None)
     assert not supports_flow_cuda(Flow(2, activation=nn.ELU), x, None)
 
 
@@ -547,7 +558,7 @@ def assert_same_results_gpu(flows, n, kernels):
     x, c = x.cuda(), None if c is None else c.cuda()
     flows[1]._native_kernels = lambda x, c: kernels
     tolerance = 1e-7 if dtype == torch.float64 else 2e-3
-    assert_same_results(flows, x, c, channel, tolerance)
+    assert_same_results(flows, x, c, channel, tolerance, average=n > 1000)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -567,13 +578,33 @@ def test_gpu_flow(name):
     assert_same_results_gpu(flows, 5000, "cuda_flow")
 
 
+LARGE_FLOWS = [
+    (32, torch.float32, 0.1),
+    (32, torch.float64, 0.3),
+    (128, torch.float32, 0.05),
+    (300, torch.float32, 0.03),
+    (300, torch.float64, 0.03),
+]
+
+
+@needs_library
+@pytest.mark.parametrize("units, dtype, noise", LARGE_FLOWS)
+def test_large_flow(units, dtype, noise):
+    """Many samples and hidden nodes"""
+    flows = make_flows(dtype, noise, dims_in=6, units=units, bins=10, channels=CHANNELS)
+    x, c = random_input(flows[0], 5000, dtype)
+    channel = torch.randint(0, CHANNELS, (5000,))
+    tolerance = 1e-7 if dtype == torch.float64 else 2e-3
+    assert_same_results(flows, x, c, channel, tolerance, average=True)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("units", [32, 300])
-def test_gpu_reproducible(units):
-    """large subnets, and exactly the same gradients in every evaluation"""
-    flows = make_flows(torch.float32, dims_in=6, units=units, bins=10, channels=CHANNELS)
+@pytest.mark.parametrize("units, dtype, noise", LARGE_FLOWS)
+def test_gpu_large_flow(units, dtype, noise):
+    """many samples and hidden nodes, and exactly the same gradients in every evaluation"""
+    flows = make_flows(dtype, noise, dims_in=6, units=units, bins=10, channels=CHANNELS)
     assert_same_results_gpu(flows, 30000, "cuda_flow")
-    x = torch.rand((30000, 6), device="cuda")
+    x = torch.rand((30000, 6), device="cuda", dtype=dtype)
     channel = torch.randint(0, CHANNELS, (30000,), device="cuda")
     first, second = [evaluate(flows[1], x, None, channel, False) for _ in range(2)]
     assert all(torch.equal(a, b) for a, b in zip(first, second))

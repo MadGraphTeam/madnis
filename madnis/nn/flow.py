@@ -247,6 +247,15 @@ def chunked_coupling_block(
     return x_out, jac
 
 
+def _add(a: torch.Tensor | float, b: torch.Tensor | float) -> torch.Tensor | float:
+    """Sum of two terms that skips the ones that are exactly zero, i.e. 0.0 instead of a tensor"""
+    if isinstance(a, float) and a == 0.0:
+        return b
+    if isinstance(b, float) and b == 0.0:
+        return a
+    return a + b
+
+
 class Flow(nn.Module, Distribution):
     """
     Coupling-block based normalizing flow (1605.08803) using rational quadratic spline
@@ -339,8 +348,8 @@ class Flow(nn.Module, Distribution):
                 parameters and are faster, but less flexible.
             native: If None, use C++ kernels on CPUs and CUDA kernels on GPUs, if they are available.
                 They need subnets of type MLP or StackedMLP with (leaky) ReLU activation, and up to
-                1024 hidden nodes on GPUs. For other subnets, only the splines are evaluated with
-                them. If True, raise an error if there are no native kernels. If False, only use PyTorch.
+                128 hidden nodes on GPUs (64 in double precision). For other subnets, only the splines
+                are evaluated with them. If True, raise an error if there are no native kernels. If False, only use PyTorch.
                 Native kernels do not support second derivatives.
         """
         super().__init__()
@@ -633,7 +642,9 @@ class Flow(nn.Module, Distribution):
             c = None if c is None else c[channel_perm]
             channel = channel.bincount(minlength=self.channels).tolist()
         elif not isinstance(channel, torch.Tensor):
-            x = x.clone()
+            # the kernels for the whole flow do not modify their input
+            if native not in FLOW_KERNELS or self.mapping is not None:
+                x = x.clone()
             if self.channel_remap_function is not None:
                 if isinstance(channel, int):
                     channel = self.channel_remap_function(channel)
@@ -651,11 +662,11 @@ class Flow(nn.Module, Distribution):
             x, blocks_jac = FLOW_KERNELS[native](self, x, c, channel, inverse)
         else:
             x, blocks_jac = self._transform_blocks(x, c, channel, inverse, native)
-        jac = jac + blocks_jac
+        jac = _add(jac, blocks_jac)
 
         if inverse:
             x, map_jac = self._apply_mappings(x, False, channel)
-            jac = jac + map_jac
+            jac = _add(jac, map_jac)
 
         if channel_perm is not None:
             channel_perm_inv = torch.argsort(channel_perm)
@@ -705,7 +716,7 @@ class Flow(nn.Module, Distribution):
             latent space vector with shape (n, dims_in).
         """
         z, jac = self.transform(x, c, channel, False)
-        log_prob = self._latent_log_prob(z) + jac
+        log_prob = _add(self._latent_log_prob(z), jac)
         if return_latent:
             return log_prob, z
         else:

@@ -155,3 +155,21 @@ def test_init_with_grid(spline):
     samples = flow.sample(20000, dtype=torch.float64).detach()
     assert abs(samples[:, 0].mean() - 1 / 3) < 0.02
     assert abs(samples[:, 1].mean() - 1 / 2) < 0.02
+
+
+def test_rqs_inverse_precision():
+    """steep splines have finite results in single precision, and the inverse is accurate"""
+    torch.manual_seed(0)
+    n, bins = 20000, 10
+    params = 100 * torch.randn((n, 1, 3 * bins + 1))
+    x = torch.rand((n, 1))
+    results = []
+    for dtype in (torch.float32, torch.float64):
+        widths, heights, derivatives = params.to(dtype).split((bins, bins, bins + 1), dim=-1)
+        y, logdet = unconstrained_rational_quadratic_spline(
+            x.to(dtype), widths, heights, derivatives, inverse=True
+        )
+        assert y.isfinite().all() and logdet.isfinite().all()
+        assert ((y >= 0) & (y <= 1)).all()
+        results.append(y.double())
+    assert (results[0] - results[1]).abs().mean() < 1e-7

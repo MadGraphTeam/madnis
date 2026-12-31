@@ -96,10 +96,14 @@ template <class F, class S> struct RationalQuadratic {
         if (inv) {
             const F dy = x - y0;
             const F a = dy * r + h * (s - d0), b = h * d0 - dy * r, q = -s * dy;
-            z = S(2) * q / (-b - vsqrt(F(b * b - S(4) * a * q)));
+            // The discriminant can only be negative because of rounding errors. The choice between two
+            // equivalent expressions for the solution avoids differences between similar numbers
+            const F disc = b * b - S(4) * a * q, root = vsqrt(select(disc > S(0), disc, zero));
+            z = select(b >= S(0), F(S(2) * q), F(root - b)) / select(b >= S(0), F(-b - root), F(S(2) * a));
         } else {
             z = (x - x0) / w;
         }
+        z = clamp(z, S(0), S(1));
         const F z1 = S(1) - z, u = z * z1, den = s + r * u;
         const F num = d1 * z * z + S(2) * s * u + d0 * z1 * z1;
         y = inv ? F(x0 + z * w) : F(y0 + h * (s * z * z + d0 * u) / den);

@@ -170,10 +170,15 @@ def rational_quadratic_spline(
         )
         c = -input_delta * (inputs - input_cumheights)
 
-        discriminant = b.pow(2) - 4 * a * c
-        # assert (discriminant >= 0).all()
-
-        root = (2 * c) / (-b - torch.sqrt(discriminant))
+        # The discriminant can only be negative because of rounding errors. There are two equivalent
+        # expressions for the solution. The choice avoids differences between similar numbers
+        discriminant = (b.pow(2) - 4 * a * c).clamp(min=torch.finfo(b.dtype).tiny)
+        sqrt = torch.sqrt(discriminant)
+        positive = b >= 0
+        root = torch.where(positive, 2 * c, sqrt - b) / torch.where(
+            positive, -b - sqrt, 2 * a
+        )
+        root = root.clamp(0.0, 1.0)
         outputs = root * input_bin_widths + input_cumwidths
 
         theta_one_minus_theta = root * (1 - root)
@@ -190,7 +195,7 @@ def rational_quadratic_spline(
 
         return outputs, -logabsdet
     else:
-        theta = (inputs - input_cumwidths) / input_bin_widths
+        theta = ((inputs - input_cumwidths) / input_bin_widths).clamp(0.0, 1.0)
         theta_one_minus_theta = theta * (1 - theta)
 
         numerator = input_heights * (
