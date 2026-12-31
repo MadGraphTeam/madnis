@@ -108,8 +108,9 @@ def subnet_parameters(flow: "Flow") -> list[torch.Tensor]:
             weights.extend(layer.weight for layer in linear)
             biases.extend(layer.bias for layer in linear)
         else:
-            weights.extend(subnet.weights)
-            biases.extend(subnet.biases)
+            # iterating over a ParameterList is slow
+            weights.extend(subnet.weights._parameters.values())
+            biases.extend(subnet.biases._parameters.values())
     return weights + biases
 
 

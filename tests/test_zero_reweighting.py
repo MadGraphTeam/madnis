@@ -187,11 +187,7 @@ def test_oversampled_counts():
     target = torch.tensor([100, 100, 100, 100])
     # without previous steps, the efficiency is assumed to be one
     assert integrator._oversampled_counts(target).tolist() == [100, 100, 100, 100]
-    channels = torch.repeat_interleave(torch.arange(4), 100)
-    nonzero = (torch.arange(400) % 100) < torch.tensor(
-        [80, 25, 0, 50]
-    ).repeat_interleave(100)
-    integrator._update_efficiencies(channels, nonzero)
+    integrator._update_efficiencies(target, torch.tensor([80, 25, 0, 50]))
     # efficiency 0.25: 0.5 / 0.25 = 2; efficiency 0: capped; at or above threshold: unchanged
     counts = integrator._oversampled_counts(target)
     assert counts[1] == 200

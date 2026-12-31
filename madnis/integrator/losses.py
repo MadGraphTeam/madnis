@@ -64,17 +64,19 @@ def multi_channel_loss(loss: SingleChannelLoss) -> MultiChannelLoss:
     return wrapped_multi
 
 
-def _channel_mean(values: torch.Tensor, channels: torch.Tensor) -> torch.Tensor:
+def _channel_mean(
+    values: torch.Tensor, channels: torch.Tensor, counts: torch.Tensor
+) -> torch.Tensor:
     """
     Computes the mean of the given values for all channels.
 
     Args:
         values: tensor with shape (n, )
         channels: channel indices, shape (n, )
+        counts: number of samples per channel
     Returns:
         mean for every channel up to the largest index, or zero for channels without samples
     """
-    counts = torch.bincount(channels)
     sums = values.new_zeros(counts.shape).index_add(0, channels, values)
     return sums / counts.clamp(min=1)
 
@@ -97,13 +99,15 @@ def _stratified_variance_channels(
     Returns:
         computed stratified variance
     """
-    mean = _channel_mean(f_true / q_sample, channels)
+    counts = torch.bincount(channels)
+    mean = _channel_mean(f_true / q_sample, channels, counts)
     sq = (f_true / q_test - mean.index_select(0, channels)) ** 2
-    variance = _channel_mean(sq * q_test / q_sample, channels)
+    variance = _channel_mean(sq * q_test / q_sample, channels, counts)
     stddev = torch.sqrt(variance + dtype_epsilon(f_true))
     # only sum over the channels that contain samples
-    stddev_sum = torch.where(torch.bincount(channels) > 0, stddev, 0.0).sum()
-    abs_integral = _channel_mean(f_true.detach().abs() / q_sample, channels).sum()
+    stddev_sum = torch.where(counts > 0, stddev, 0.0).sum()
+    abs_weights = f_true.detach().abs() / q_sample
+    abs_integral = _channel_mean(abs_weights, channels, counts).sum()
     return (stddev_sum / abs_integral) ** 2
 
 
@@ -165,7 +169,8 @@ def stratified_variance_softclip(
         abs_integral = torch.mean(f_true.detach().abs() / q_sample)
         return _variance(f_true, q_test, q_sample) / abs_integral.square()
 
-    norm = _channel_mean(f_true.detach().abs() / q_sample, channels)[channels]
+    abs_weights = f_true.detach().abs() / q_sample
+    norm = _channel_mean(abs_weights, channels, torch.bincount(channels))[channels]
     f_true = softclip(f_true / q_sample / norm, threshold) * q_sample * norm
     return _stratified_variance_channels(f_true, q_test, q_sample, channels)
 

@@ -727,3 +727,15 @@ def test_sample_batch_cat_adds_zero_counts():
     cat = SampleBatch.cat(batches)
     assert len(cat.x) == 7
     assert cat.zero_counts.tolist() == [4, 6]
+
+
+def test_sample_batch_does_not_copy():
+    x, q, f = torch.rand(10, 2), torch.rand(10), torch.rand(10)
+    batch = SampleBatch(x, None, q, f, None)
+    assert next(iter(batch)) is x
+    assert batch.map(lambda t: t).func_vals is f
+    # the result does not share its memory with the integrand
+    assert SampleBatch.cat([batch]).x is not x
+    double = SampleBatch.cat([batch, batch])
+    assert torch.equal(double.x, torch.cat((x, x)))
+    assert double.y is None

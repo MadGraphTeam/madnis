@@ -349,8 +349,8 @@ class Flow(nn.Module, Distribution):
             native: If None, use C++ kernels on CPUs and CUDA kernels on GPUs, if they are available.
                 They need subnets of type MLP or StackedMLP with (leaky) ReLU activation, and up to
                 128 hidden nodes on GPUs (64 in double precision). For other subnets, only the splines
-                are evaluated with them. If True, raise an error if there are no native kernels. If False, only use PyTorch.
-                Native kernels do not support second derivatives.
+                are evaluated with them. If True, raise an error if there are no native kernels. If
+                False, only use PyTorch. Native kernels do not support second derivatives.
         """
         super().__init__()
 

@@ -6,7 +6,7 @@ import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import astuple, dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
 import numpy as np
@@ -161,7 +161,8 @@ class SampleBatch:
         """
         Returns iterator over the fields of the class
         """
-        return iter(astuple(self)[:-1])
+        # not astuple, because it makes a copy of every tensor
+        return iter([getattr(self, item.name) for item in fields(self)[:-1]])
 
     def map(self, func: Callable[[torch.Tensor], torch.Tensor]) -> "SampleBatch":
         """
@@ -658,7 +659,10 @@ class Integrator(nn.Module):
         alpha = alpha_prior * self._active_channels_mask_ungrouped()
         mask = samples.func_vals != 0
         y = self._cwnet_input(samples)
-        alpha[mask] *= self.cwnet(y[mask]).exp()
+        if mask.all():
+            alpha = alpha * self.cwnet(y).exp()
+        else:
+            alpha[mask] *= self.cwnet(y[mask]).exp()
         # At points where all channel weights vanish, the integrand is zero (this is checked
         # when the integrand is called), so the channel weights can be set to zero there.
         alpha_sum = alpha.sum(dim=1, keepdim=True)
@@ -926,7 +930,8 @@ class Integrator(nn.Module):
                 else samples.integration_channels
             ),
         )
-        if loss.isnan().item():
+        loss_value = loss.item()
+        if math.isnan(loss_value):
             warnings.warn("nan batch: skipping optimization")
             if self._record is not None:
                 self._record.skipped = True
@@ -938,13 +943,13 @@ class Integrator(nn.Module):
                 grads = [param.grad for param in self._trained_parameters()]
                 self._record.grad_norm = (
                     torch.linalg.vector_norm(
-                        torch.stack([torch.linalg.vector_norm(grad) for grad in grads])
+                        torch.stack(torch._foreach_norm(grads))
                     ).item()
                     if len(grads) > 0
                     else 0.0
                 )
             self.optimizer.step()
-        return loss.item(), means, variances, counts
+        return loss_value, means, variances, counts
 
     def _clip_gradients(self) -> torch.Tensor:
         """
@@ -1140,23 +1145,24 @@ class Integrator(nn.Module):
             Tensor with number of samples per channel, shape (channels,)
         """
         assert channel_weights.shape == (self.integration_channel_count,)
-        n_active_channels = torch.count_nonzero(self.active_channels_mask).item()
+        # many operations with small tensors, which are slow on a GPU
+        channel_weights = channel_weights.cpu()
+        active_channels_mask = self.active_channels_mask.cpu()
+        n_active_channels = torch.count_nonzero(active_channels_mask).item()
         uniform_per_channel = int(
             np.ceil(n * uniform_channel_ratio / n_active_channels)
         )
         n_per_channel = torch.full(
-            (self.integration_channel_count,),
-            uniform_per_channel,
-            device=self.dummy.device,
+            (self.integration_channel_count,), uniform_per_channel, device="cpu"
         )
-        n_per_channel[~self.active_channels_mask] = 0
+        n_per_channel[~active_channels_mask] = 0
 
         n_weighted = max(n - n_per_channel.sum(), 0)
         if n_weighted > 0:
             normed_weights = (
-                channel_weights / channel_weights[self.active_channels_mask].sum()
+                channel_weights / channel_weights[active_channels_mask].sum()
             )
-            normed_weights[~self.active_channels_mask] = 0.0
+            normed_weights[~active_channels_mask] = 0.0
             probs = torch.clamp(
                 normed_weights - uniform_channel_ratio / n_active_channels, min=0
             )
@@ -1171,7 +1177,7 @@ class Integrator(nn.Module):
             remove = non_empty & (torch.cumsum(non_empty, dim=0) <= excess)
             n_per_channel -= remove.long()
             excess -= int(remove.sum().item())
-        return n_per_channel
+        return n_per_channel.to(self.dummy.device)
 
     def _unweight_for_buffer(self, samples: SampleBatch) -> SampleBatch:
         """
@@ -1380,24 +1386,23 @@ class Integrator(nn.Module):
         )
         return torch.ceil(target_counts * factor).long()
 
-    def _update_efficiencies(self, channels: torch.Tensor, nonzero: torch.Tensor):
+    def _update_efficiencies(
+        self, sample_counts: torch.Tensor, nonzero_counts: torch.Tensor
+    ):
         """
         Updates the estimated fractions of samples with non-zero integrand in every channel.
 
         Args:
-            channels: integration channel of every sample, shape (n, )
-            nonzero: mask of the samples with non-zero integrand, shape (n, )
+            sample_counts: number of samples per channel, shape (channels, )
+            nonzero_counts: number of samples with non-zero integrand per channel, shape
+                (channels, )
         """
-        n_channels = len(self._generated_ema)
         dtype = self._generated_ema.dtype
-        generated = torch.bincount(channels, minlength=n_channels).to(dtype)
-        nonzero_counts = torch.bincount(channels[nonzero], minlength=n_channels).to(
-            dtype
-        )
+        generated = sample_counts.to(dtype)
         # only channels that were sampled in this step are updated
         decay = torch.where(generated > 0, EFFICIENCY_DECAY, 1.0).to(dtype)
         self._generated_ema.mul_(decay).add_(generated)
-        self._nonzero_ema.mul_(decay).add_(nonzero_counts)
+        self._nonzero_ema.mul_(decay).add_(nonzero_counts.to(dtype))
 
     def _get_samples(
         self,
@@ -1451,20 +1456,22 @@ class Integrator(nn.Module):
             return samples
 
         channels = self._batch_channels(samples)
-        nonzero = samples.func_vals != 0
-        self._update_efficiencies(channels, nonzero)
+        sample_counts = torch.bincount(channels, minlength=n_channels)
+        nonzero = torch.nonzero(samples.func_vals)[:, 0]
+        all_nonzero = len(nonzero) == len(channels)
+        nonzero_counts = (
+            sample_counts
+            if all_nonzero
+            else torch.bincount(channels[nonzero], minlength=n_channels)
+        )
+        self._update_efficiencies(sample_counts, nonzero_counts)
         if self._record is not None:
-            n_channels = self.integration_channel_count or 1
-            self._record.sample_counts = torch.bincount(channels, minlength=n_channels)
-            self._record.nonzero_counts = torch.bincount(
-                channels[nonzero], minlength=n_channels
-            )
+            self._record.sample_counts = sample_counts
+            self._record.nonzero_counts = nonzero_counts
         if self.drop_zero_integrands:
-            zero_counts = torch.bincount(
-                channels[~nonzero], minlength=self.integration_channel_count or 1
-            )
-            samples = samples.map(lambda t: t[nonzero])
-            samples.zero_counts = zero_counts
+            if not all_nonzero:
+                samples = samples.map(lambda t: t[nonzero])
+            samples.zero_counts = sample_counts - nonzero_counts
             samples = self._rescale_dropped(samples)
         return samples
 
@@ -1620,12 +1627,15 @@ class Integrator(nn.Module):
         if online_metrics is None:
             return
 
-        status.integration = integration_metrics(*online_metrics)
-        status.sample_count = int(record.sample_counts.sum().item())
-        status.nonzero_count = int(record.nonzero_counts.sum().item())
+        # many operations with small tensors, which are slow on a GPU
+        status.integration = integration_metrics(*(t.cpu() for t in online_metrics))
+        sample_counts = record.sample_counts.tolist()
+        nonzero_counts = record.nonzero_counts.tolist()
+        status.sample_count = sum(sample_counts)
+        status.nonzero_count = sum(nonzero_counts)
         if self.multichannel:
-            status.channel_sample_counts = record.sample_counts.tolist()
-            status.channel_nonzero_counts = record.nonzero_counts.tolist()
+            status.channel_sample_counts = sample_counts
+            status.channel_nonzero_counts = nonzero_counts
 
         weights = record.weights
         nonzero_weights = int(torch.count_nonzero(weights).item())
