@@ -211,12 +211,11 @@ class StackedMLP(nn.Module):
         Returns:
             network output, shape (n_chunks, chunk_size, features_out)
         """
-        # older torch versions can not compile loops over a ParameterList
-        for i in range(len(self.weights)):
+        for i, (weight, bias) in enumerate(zip(self.weights, self.biases)):
             if i > 0:
                 x = self.activation(x)
-            w = self.weights[i].index_select(0, chunk_channels)
-            b = self.biases[i].index_select(0, chunk_channels)
+            w = weight.index_select(0, chunk_channels)
+            b = bias.index_select(0, chunk_channels)
             x = torch.baddbmm(b[:, None, :], x, w.transpose(1, 2))
         return x
 

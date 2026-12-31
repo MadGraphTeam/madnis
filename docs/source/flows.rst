@@ -173,9 +173,7 @@ The argument ``native`` of the flow controls the use of the kernels:
 - ``native=True`` raises an error if there are no kernels for the device.
 - ``native=False`` only uses PyTorch. This is needed to compute second derivatives.
 
-Alternatively, ``compile=True`` uses ``torch.compile`` for the coupling blocks. This makes the first
-training step slow, and is only useful for long trainings if there are no native kernels. For a
-MadNIS training, the arguments are passed to the flow with ``flow_kwargs``:
+For a MadNIS training, the arguments are passed to the flow with ``flow_kwargs``:
 
 .. code-block:: python
 

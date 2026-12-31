@@ -17,7 +17,6 @@ from ..native import (
     supports_flow,
     supports_flow_cuda,
 )
-from .compile import compile_dynamic
 from .mlp import MLP, StackedMLP, optimal_chunk_size, split_into_chunks
 from .splines import (
     affine_spline,
@@ -193,8 +192,7 @@ def coupling_block(
     *spline_args,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Evaluates the subnet and the splines of a coupling block. Doing this in one function allows
-    ``torch.compile`` to optimize them together.
+    Evaluates the subnet and the splines of a coupling block.
 
     Args:
         x_trafo: components that are transformed, shape (n, n_trafo)
@@ -221,8 +219,7 @@ def chunked_coupling_block(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Same as ``coupling_block`` for multiple channels. All channels are evaluated at once by
-    splitting them up into chunks, see ``split_into_chunks``. Only the number of samples, the number
-    of chunks and the chunk size change between calls, but not the number of arguments.
+    splitting them up into chunks, see ``split_into_chunks``.
 
     Args:
         x_trafo: components that are transformed, sorted by channel, shape (n, n_trafo)
@@ -286,7 +283,6 @@ class Flow(nn.Module, Distribution):
         min_bin_height: float = 1e-3,
         min_bin_derivative: float = 1e-3,
         chunk_size: int | None = None,
-        compile: bool = False,
         spline: Literal["rqs", "quadratic", "affine"] = "rqs",
         native: bool | None = None,
     ):
@@ -338,10 +334,6 @@ class Flow(nn.Module, Distribution):
             chunk_size: For multi-channel flows with StackedMLP subnets, the samples of every
                 channel are split up into chunks of this size to evaluate all channels at once. If
                 None, it is chosen based on the channel sizes and the size of the subnets.
-            compile: If True, use ``torch.compile`` for the coupling blocks. This makes the first
-                training step slow. Afterwards, batch sizes and channel sizes can change without
-                compiling again. For subnets other than MLP and StackedMLP, only the splines are
-                compiled.
             spline: Type of the splines. "rqs": rational quadratic splines. "quadratic": quadratic
                 splines, i.e. a continuous and piecewise linear density. "affine": affine splines
                 with bins of equal width, i.e. a piecewise constant density. They have fewer
@@ -365,11 +357,8 @@ class Flow(nn.Module, Distribution):
         self.min_bin_height = min_bin_height
         self.min_bin_derivative = min_bin_derivative
         self.chunk_size = chunk_size
-        self.compile_blocks = compile
         if spline not in SPLINE_PARAMS:
             raise ValueError(f"Unknown spline type {spline}")
-        if compile and native:
-            raise ValueError("compile and native can not be used at the same time")
         self.spline = spline
         self.native = native
 
@@ -514,7 +503,7 @@ class Flow(nn.Module, Distribution):
             "flow" and "cuda_flow" to use the C++ or CUDA kernels for all blocks, "spline" and
             "cuda_spline" to use them only for the splines, or None to use PyTorch
         """
-        if self.native is False or self.compile_blocks:
+        if self.native is False:
             return None
         if x.device.type == "cuda" and x.is_floating_point() and cuda_available():
             return "cuda_flow" if supports_flow_cuda(self, x, c) else "cuda_spline"
@@ -594,8 +583,6 @@ class Flow(nn.Module, Distribution):
                 block = spline_function
                 tensors = (x_trafo, subnet(x_cond, *channel_args))
                 args = ()
-            if self.compile_blocks:
-                block = compile_dynamic(block, *tensors)
             x_out, block_jac = block(*tensors, *args, *spline_args)
             x = x.index_copy(1, trafo_indices, x_out)
             jac = block_jac if jac is None else jac + block_jac

@@ -307,8 +307,6 @@ def test_invalid_shapes():
 
 
 def test_options(monkeypatch):
-    with pytest.raises(ValueError, match="same time"):
-        Flow(2, compile=True, native=True)
     with pytest.raises(ValueError, match="Unknown spline"):
         Flow(2, spline="cubic")
     x = torch.rand((10, 2))

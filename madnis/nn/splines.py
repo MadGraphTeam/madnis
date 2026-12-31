@@ -42,8 +42,7 @@ def unconstrained_rational_quadratic_spline(
     """
     low, high = (bottom, top) if inverse else (left, right)
     # The spline is evaluated for all points, with the outside points clamped to the interval,
-    # and torch.where selects the result. In contrast to boolean indexing, the shapes do not
-    # depend on the data, so that the function can be compiled.
+    # and torch.where selects the result. On GPUs, this is faster than boolean indexing.
     inside = torch.all((inputs >= low) & (inputs <= high), dim=-1, keepdim=True)
     outputs, logabsdet = rational_quadratic_spline(
         inputs=inputs.clamp(low, high),
