@@ -317,6 +317,7 @@ def test_options(monkeypatch):
         dtype=torch.float32,
         is_floating_point=lambda: True,
     )
+    monkeypatch.setattr(torch.version, "hip", None)
     for available, supported, expected in (
         (True, True, "cuda_flow"),
         (True, False, "cuda_spline"),
