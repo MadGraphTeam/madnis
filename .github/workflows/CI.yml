@@ -70,6 +70,8 @@ jobs:
         python -m pip install -e .
         # vegas is only needed to compare the VEGAS grid with the reference implementation
         python -m pip install pytest pytest-cov vegas
+        # to test that the GPU kernels can be compiled for AMD GPUs
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends libamdhip64-dev
 
     - name: Test pytest
       run: |

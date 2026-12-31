@@ -169,9 +169,12 @@ splines, because the matrix products of PyTorch are faster then.
 
 The argument ``native`` of the flow controls the use of the kernels:
 
-- ``native=None`` is the default. It uses the kernels if they are available.
+- ``native=None`` is the default. It uses the kernels if they are available, except on AMD GPUs.
 - ``native=True`` raises an error if there are no kernels for the device.
 - ``native=False`` only uses PyTorch. This is needed to compute second derivatives.
+
+The CUDA kernels can also be used on AMD GPUs with ``native=True``, which needs torch 2.10 or later. They are
+compiled as HIP code then. This is experimental, because it was not tested on these GPUs yet.
 
 For a MadNIS training, the arguments are passed to the flow with ``flow_kwargs``:
 

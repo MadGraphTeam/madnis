@@ -1,9 +1,17 @@
 // CUDA kernels for the splines, compiled at runtime by native/cuda.py. MADNIS_BOUNDS contains the
-// boundaries of the spline. transforms.h is inserted by python.
+// boundaries of the spline, and MADNIS_BLOCK_SIZE the number of threads per block. transforms.h is
+// inserted by python. The same code is used for AMD GPUs, where it is compiled as HIP code.
 
 #define MADNIS_FUNC __device__ inline
-#define MADNIS_NOINLINE __device__ __noinline__
 #define MADNIS_UNROLL _Pragma("unroll")
+#ifdef __HIP__
+// without the number of threads and with function calls, the compiler has not enough registers
+#define MADNIS_KERNEL(threads) __global__ __launch_bounds__(threads)
+#define MADNIS_NOINLINE MADNIS_FUNC
+#else
+#define MADNIS_KERNEL(threads) __global__
+#define MADNIS_NOINLINE __device__ __noinline__
+#endif
 
 template <class T> MADNIS_FUNC T select(bool mask, T a, T b) { return mask ? a : b; }
 MADNIS_FUNC float vexp(float x) { return expf(x); }
@@ -35,7 +43,7 @@ template <class T> MADNIS_FUNC bool is_inside(int dims, const T* x, T low, T hig
 
 // one thread per sample
 template <class T, class Spline, int BINS, bool INVERSE>
-__global__ void spline_forward(
+MADNIS_KERNEL(MADNIS_BLOCK_SIZE) void spline_forward(
     int n, int dims, const T* __restrict__ x, const T* __restrict__ params, T* __restrict__ out,
     T* __restrict__ logdet
 ) {
@@ -59,7 +67,7 @@ __global__ void spline_forward(
 }
 
 template <class T, class Spline, int BINS, bool INVERSE>
-__global__ void spline_backward(
+MADNIS_KERNEL(MADNIS_BLOCK_SIZE) void spline_backward(
     int n, int dims, const T* __restrict__ x, const T* __restrict__ params,
     const T* __restrict__ grad_out, const T* __restrict__ grad_logdet, T* __restrict__ grad_x,
     T* __restrict__ grad_params

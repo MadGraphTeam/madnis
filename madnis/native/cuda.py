@@ -61,7 +61,25 @@ def kernel_source(bounds: tuple[float, ...], constants: str | None = None) -> st
         source += (
             f"namespace config {{\n{constants}\n}}\n" + (path / "flow.cu").read_text()
         )
-    return f"#define MADNIS_BOUNDS {{{values}}}\n" + source
+    defines = f"#define MADNIS_BLOCK_SIZE {BLOCK_SIZE}\n#define MADNIS_BOUNDS {{{values}}}\n"
+    return defines + source
+
+
+class GPU(NamedTuple):
+    """
+    Attributes:
+        architecture: architecture for the compiler, "sm_..." for NVIDIA and "gfx..." for AMD GPUs
+        processors: number of processors
+        block_memory: maximal shared memory of a thread block in bytes
+        processor_memory: shared memory for all thread blocks on one processor in bytes
+        min_threads: minimal number of threads per thread block for the whole flow
+    """
+
+    architecture: str
+    processors: int
+    block_memory: int
+    processor_memory: int
+    min_threads: int
 
 
 class FlowCode(NamedTuple):
@@ -95,6 +113,7 @@ def flow_code(
     units: tuple[int, ...],
     size: int,
     max_shared_memory: int,
+    min_threads: int = 128,
 ) -> FlowCode:
     """
     Specializes the kernels in flow.cu for the shape of a flow.
@@ -108,6 +127,7 @@ def flow_code(
         units: number of inputs and outputs of all layers, for all blocks
         size: size of a floating point number in bytes
         max_shared_memory: maximal shared memory of a thread block in bytes
+        min_threads: minimal number of threads per thread block
     """
     blocks = len(trafo_dims)
     layers = len(units) // blocks - 1
@@ -145,7 +165,7 @@ def flow_code(
         samples //= 2
     # every thread computes 4 x 4 numbers in the matrix products of the hidden layers
     rows = round_up(min(TILE_ROWS, max(inputs[1:], default=TILE_ROWS)))
-    threads = min(THREADS, max(128, rows // 4 * samples // 4))
+    threads = min(THREADS, max(min_threads, rows // 4 * samples // 4))
     positions, forward, backward = layout(samples)
     positions["HIDDEN"] = [0, *accumulate(hidden[:-1])]
 
@@ -192,22 +212,48 @@ def kernel_name(
 
 
 @cache
-def nvrtc_library() -> ctypes.CDLL:
-    """NVRTC library that is installed together with torch. Older torch versions do not find it"""
+def compiler_library(hip: bool) -> ctypes.CDLL:
+    """
+    Library that compiles kernels at runtime. This is NVRTC for NVIDIA GPUs and hipRTC for AMD GPUs.
+    Both are installed together with the versions of torch for these GPUs.
+    """
+    folder = Path(torch.__file__).parent
+    if hip:
+        # in some versions, hipRTC is a part of the HIP library
+        names = ["libhiprtc.so", "libamdhip64.so"]
+        paths = [str(path) for path in (folder / "lib" / name for name in names) if path.exists()]
+        for path in paths + names:
+            try:
+                library = ctypes.CDLL(path)
+            except OSError:
+                continue
+            if hasattr(library, "hiprtcCreateProgram"):
+                return library
+        raise OSError("Could not find the hipRTC library")
+    # older torch versions do not find the NVRTC library
+    paths = sorted((folder.parent / "nvidia").glob("*/lib/libnvrtc.so.*"))
+    if paths:
+        return ctypes.CDLL(str(paths[0]))
+    if torch.version.cuda is None:
+        raise OSError("Could not find the NVRTC library")
     from torch.cuda._utils import _get_nvrtc_library
 
-    folder = Path(torch.__file__).parents[1] / "nvidia"
-    paths = sorted(folder.glob("*/lib/libnvrtc.so.*"))
-    return ctypes.CDLL(str(paths[0])) if paths else _get_nvrtc_library()
+    return _get_nvrtc_library()
 
 
 @cache
 def cuda_available() -> bool:
-    """Checks whether the kernels can be compiled and loaded, which requires torch 2.8 or later"""
+    """
+    Checks whether the kernels can be compiled and loaded, which requires torch 2.8 or later for NVIDIA
+    GPUs, and torch 2.10 or later for AMD GPUs
+    """
+    hip = torch.version.hip is not None
     try:
         from torch.cuda._utils import _cuda_load_module  # noqa: F401
 
-        nvrtc_library()
+        if hip:
+            from torch.cuda._utils import _get_gpu_runtime_library  # noqa: F401
+        compiler_library(hip)
     except (ImportError, OSError):
         return False
     return True
@@ -215,47 +261,47 @@ def cuda_available() -> bool:
 
 def compile_kernel(source: str, name: str, architecture: str) -> tuple[bytes, str]:
     """
-    Compiles a kernel with NVRTC, which is part of the CUDA versions of torch. This needs neither
-    the CUDA toolkit nor a GPU.
+    Compiles a kernel with NVRTC or hipRTC. This needs neither the CUDA or ROCm toolkits nor a GPU.
 
     Args:
         source: CUDA code
         name: name of the kernel, including template arguments
-        architecture: architecture of the GPU, e.g. "sm_80"
+        architecture: architecture of the GPU, e.g. "sm_80" or "gfx90a"
     Returns:
         tuple with the binary code and the name of the kernel in this code
     """
-    nvrtc = nvrtc_library()
-    program = ctypes.c_void_p()
-    options = [f"--gpu-architecture={architecture}", "--std=c++17"]
+    hip = architecture.startswith("gfx")
+    library = compiler_library(hip)
+    # the functions of both libraries only differ by their names
+    prefix, code = ("hiprtc", "Code") if hip else ("nvrtc", "CUBIN")
+    option = "--offload-arch" if hip else "--gpu-architecture"
+    options = [f"{option}={architecture}", "-std=c++17"]
     c_options = (ctypes.c_char_p * len(options))(*(o.encode() for o in options))
+    program = ctypes.c_void_p()
     size = ctypes.c_size_t()
+
+    def call(function: str, *args) -> int:
+        return getattr(library, prefix + function)(*args)
 
     def check(error: int):
         if error:
-            nvrtc.nvrtcGetProgramLogSize(program, ctypes.byref(size))
+            call("GetProgramLogSize", program, ctypes.byref(size))
             log = ctypes.create_string_buffer(size.value + 1)
-            nvrtc.nvrtcGetProgramLog(program, log)
+            call("GetProgramLog", program, log)
             raise RuntimeError(f"Compilation of {name} failed: {log.value.decode()}")
 
-    nvrtc.nvrtcCreateProgram(
-        ctypes.byref(program), source.encode(), b"madnis.cu", 0, None, None
-    )
+    call("CreateProgram", ctypes.byref(program), source.encode(), b"madnis.cu", 0, None, None)
     try:
-        check(nvrtc.nvrtcAddNameExpression(program, name.encode()))
-        check(nvrtc.nvrtcCompileProgram(program, len(options), c_options))
-        check(nvrtc.nvrtcGetCUBINSize(program, ctypes.byref(size)))
+        check(call("AddNameExpression", program, name.encode()))
+        check(call("CompileProgram", program, len(options), c_options))
+        check(call(f"Get{code}Size", program, ctypes.byref(size)))
         binary = ctypes.create_string_buffer(size.value)
-        check(nvrtc.nvrtcGetCUBIN(program, binary))
+        check(call(f"Get{code}", program, binary))
         lowered_name = ctypes.c_char_p()
-        check(
-            nvrtc.nvrtcGetLoweredName(
-                program, name.encode(), ctypes.byref(lowered_name)
-            )
-        )
+        check(call("GetLoweredName", program, name.encode(), ctypes.byref(lowered_name)))
         return binary.raw, lowered_name.value.decode()
     finally:
-        nvrtc.nvrtcDestroyProgram(ctypes.byref(program))
+        call("DestroyProgram", ctypes.byref(program))
 
 
 @cache
@@ -280,9 +326,7 @@ def load_kernel(
         _get_cuda_library,
     )
 
-    properties = torch.cuda.get_device_properties(device)
-    architecture = f"sm_{properties.major}{properties.minor}"
-    binary, lowered_name = compile_kernel(source, name, architecture)
+    binary, lowered_name = compile_kernel(source, name, gpu_properties(device).architecture)
     with torch.cuda.device(device):
         kernel = _cuda_load_module(binary, [lowered_name])[lowered_name]
         if shared_memory >= 48 * 1024:
@@ -365,10 +409,18 @@ def spline_transform_cuda(
     return x_out.reshape(shape), log_jac.reshape(shape[:-1])
 
 
-def device_limits(device: torch.device) -> tuple[int, int]:  # pragma: no cover, needs a GPU
-    """Maximal shared memory of a thread block in bytes, and number of processors of a GPU"""
+def gpu_properties(device: torch.device) -> GPU:
+    """Returns the properties of a GPU that are needed for the kernels"""
     properties = torch.cuda.get_device_properties(device)
-    return properties.shared_memory_per_block_optin, properties.multi_processor_count
+    processors = properties.multi_processor_count
+    if torch.version.hip is None:
+        architecture = f"sm_{properties.major}{properties.minor}"
+        memory = properties.shared_memory_per_block_optin
+        return GPU(architecture, processors, memory, 160 * 1024, 128)
+    # There is only space for one large thread block per processor, so it needs more threads. PyTorch
+    # does not know the size of the shared memory
+    memory = (160 if properties.gcnArchName.startswith("gfx950") else 64) * 1024
+    return GPU(properties.gcnArchName, processors, memory, memory, 256)
 
 
 def _chunks(sizes: list[int], samples: int) -> np.ndarray:
@@ -401,17 +453,17 @@ class _FlowKernels:
         sizes: number of samples in every channel
         order: indices of the samples sorted by channel, or None if they are sorted
         device: the GPU
-        processors: number of processors of the GPU
+        gpu: properties of the GPU
     """
 
-    def __init__(self, name, bounds, code, sizes, order, device, processors):
+    def __init__(self, name, bounds, code, sizes, order, device, gpu):
         self.name = name
         self.source = kernel_source(bounds, code.constants)
         self.code = code
         self.sizes = sizes
         self.order = order
         self.device = device
-        self.processors = processors
+        self.gpu = gpu
 
     def _tensor(self, array):
         return torch.from_numpy(array).to(self.device, non_blocking=True)
@@ -460,8 +512,9 @@ class _FlowKernels:
         # Every thread block sums up the gradients of several chunks in its own memory. There are not
         # more blocks than the GPU can run at once, or than fit into the memory limit
         samples, bytes_per_block = self.code.samples, self.code.params * params.element_size()
-        n_blocks = self.processors * max(1, min(2048 // self.code.threads, 160 * 1024 // self.code.backward))
-        n_blocks = min(n_blocks, max(self.processors, GRADIENT_MEMORY // bytes_per_block))
+        processors, memory = self.gpu.processors, self.gpu.processor_memory
+        n_blocks = processors * max(1, min(2048 // self.code.threads, memory // self.code.backward))
+        n_blocks = min(n_blocks, max(processors, GRADIENT_MEMORY // bytes_per_block))
         n_chunks = sum(-(-size // samples) for size in self.sizes)
         chunks = _chunks(self.sizes, samples * -(-n_chunks // n_blocks))
         counts = np.bincount(chunks[:, 2], minlength=len(self.sizes))
@@ -551,7 +604,7 @@ def flow_transform_cuda(
         channel = counts.scatter_add_(0, channel, torch.ones_like(channel)).tolist()
 
     parameters = subnet_parameters(flow)
-    max_shared_memory, processors = device_limits(x.device)
+    gpu = gpu_properties(x.device)
     code = flow_code(
         flow.dims_in,
         flow.dims_c if c is not None else 0,
@@ -560,11 +613,12 @@ def flow_transform_cuda(
         tuple(flow.trafo_dims),
         tuple(subnet_units(flow, parameters)),
         x.element_size(),
-        max_shared_memory,
+        gpu.block_memory,
+        gpu.min_threads,
     )
     name = kernel_name("", x.dtype, flow.spline, flow.bins, inverse)
     kernels = _FlowKernels(
-        name, flow.spline_bounds, code, channel, order, x.device, processors
+        name, flow.spline_bounds, code, channel, order, x.device, gpu
     )
     tensors = (x.contiguous(), None if c is None else c.contiguous(), *parameters)
     save = torch.is_grad_enabled() and any(

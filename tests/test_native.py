@@ -18,12 +18,14 @@ import madnis.native.cuda
 from madnis.native import cpu_library, spline_transform_cpu, spline_transform_cuda
 from madnis.native.cpu import _gemm
 from madnis.native.cuda import (
+    GPU,
     compile_kernel,
+    compiler_library,
     cuda_available,
     flow_code,
+    gpu_properties,
     kernel_name,
     kernel_source,
-    nvrtc_library,
     supports_flow_cuda,
 )
 from madnis.nn import Flow
@@ -326,6 +328,12 @@ def test_options(monkeypatch):
         assert Flow(2, native=False)._native_kernels(cuda_input, None) is None
     with pytest.raises(RuntimeError, match="No native kernels"):
         Flow(2, native=True)._native_kernels(cuda_input, None)
+    # on AMD GPUs, the kernels are only used if native is True
+    with monkeypatch.context() as context:
+        context.setattr(torch.version, "hip", "6.4")
+        context.setattr("madnis.nn.flow.cuda_available", lambda: True)
+        assert Flow(2)._native_kernels(cuda_input, None) is None
+        assert Flow(2, native=True)._native_kernels(cuda_input, None) == "cuda_flow"
     # without the library, PyTorch is used by default
     assert cpu_library(versions=()) is None
     monkeypatch.setattr("madnis.nn.flow.cpu_library", lambda: None)
@@ -357,6 +365,7 @@ HOST_CODE = """
 #define __constant__ static
 #define __shared__
 #define __noinline__
+#define __launch_bounds__(threads)
 struct Index {{ int x; }};
 static thread_local Index blockIdx, blockDim, threadIdx;
 static std::barrier<>* barrier;
@@ -431,7 +440,8 @@ def cuda_on_cpu(tmp_path, monkeypatch):
     monkeypatch.setattr(madnis.native.cuda, "load_kernel", load_kernel)
     # small thread blocks and tiles, because switching between threads is slow. With two processors, every
     # thread block evaluates several chunks in the backward pass
-    monkeypatch.setattr(madnis.native.cuda, "device_limits", lambda device: (1 << 16, 2))
+    gpu = GPU("sm_80", 2, 1 << 16, 1 << 17, 128)
+    monkeypatch.setattr(madnis.native.cuda, "gpu_properties", lambda device: gpu)
     for name, value in dict(THREADS=6, SAMPLES=16, TILE_ROWS=16, TILE_STEPS=8).items():
         monkeypatch.setattr(madnis.native.cuda, name, value)
     madnis.native.cuda.flow_code.cache_clear()
@@ -511,41 +521,96 @@ def test_flow_code(units):
     assert code.params == sum((n + 1) * m for n, m in zip(all_units, all_units[1:])) - 63 * 2
 
 
+def test_hip_flow(cuda_on_cpu, monkeypatch):
+    """the variant of the code for AMD GPUs"""
+    source = lambda *args: "#define __HIP__\n" + kernel_source(*args)  # noqa: E731
+    monkeypatch.setattr(madnis.native.cuda, "kernel_source", source)
+    for kernels in ("cuda_flow", "cuda_spline"):
+        flows = make_flows(dims_c=2, channels=CHANNELS)
+        monkeypatch.setattr(flows[1], "_native_kernels", lambda x, c: kernels)
+        x, c = random_input(flows[0], 100)
+        assert_same_results(flows, x, c, torch.randint(0, CHANNELS, (100,)))
+
+
+def test_gpu_properties(monkeypatch):
+    properties = SimpleNamespace(
+        major=8,
+        minor=0,
+        multi_processor_count=100,
+        shared_memory_per_block_optin=1 << 17,
+        gcnArchName="gfx90a:sramecc+:xnack-",
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    monkeypatch.setattr(torch.version, "hip", None)
+    gpu = gpu_properties("cuda")
+    assert (gpu.architecture, gpu.processors, gpu.block_memory) == ("sm_80", 100, 1 << 17)
+    # these properties are not available for AMD GPUs
+    del properties.major, properties.minor, properties.shared_memory_per_block_optin
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    gpu = gpu_properties("cuda")
+    assert (gpu.architecture, gpu.block_memory) == (properties.gcnArchName, 1 << 16)
+
+
 def test_cuda_available(monkeypatch):
-    def no_library():
+    def no_library(hip):
         raise OSError
 
-    monkeypatch.setattr(madnis.native.cuda, "nvrtc_library", no_library)
+    monkeypatch.setattr(madnis.native.cuda, "compiler_library", no_library)
     assert not cuda_available.__wrapped__()
-    monkeypatch.setattr(madnis.native.cuda, "nvrtc_library", lambda: None)
-    has_loader = hasattr(torch.cuda._utils, "_cuda_load_module")
-    assert cuda_available.__wrapped__() == has_loader
+    monkeypatch.setattr(madnis.native.cuda, "compiler_library", lambda hip: None)
+    for hip, function in ((None, "_cuda_load_module"), ("6.4", "_get_gpu_runtime_library")):
+        monkeypatch.setattr(torch.version, "hip", hip)
+        assert cuda_available.__wrapped__() == hasattr(torch.cuda._utils, function)
 
 
-def test_cuda_compilation():
-    """the kernels can be compiled for GPUs. This does not need a GPU, but the NVRTC library"""
+def test_compiler_library(monkeypatch, tmp_path):
+    def no_library(name):
+        raise OSError
+
+    monkeypatch.setattr(torch, "__file__", str(tmp_path / "torch" / "__init__.py"))
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(ctypes, "CDLL", no_library)
+    for hip, name in ((False, "NVRTC"), (True, "hipRTC")):
+        with pytest.raises(OSError, match=f"Could not find the {name} library"):
+            compiler_library.__wrapped__(hip)
+    # torch searches for NVRTC if it is not installed as a python package
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    function = "_get_nvrtc_library"
+    monkeypatch.setattr(torch.cuda._utils, function, lambda: "NVRTC", raising=False)
+    assert compiler_library.__wrapped__(False) == "NVRTC"
+
+
+@pytest.mark.parametrize("architecture", ["sm_80", "gfx90a", "gfx942", "gfx1100"])
+def test_gpu_compilation(architecture):
+    """
+    The kernels can be compiled for GPUs. This does not need a GPU, but the NVRTC library, or the hipRTC
+    library for AMD GPUs, for example from the Ubuntu package libamdhip64-dev
+    """
     try:
-        nvrtc_library()
+        compiler_library(architecture.startswith("gfx"))
     except (ImportError, OSError):
-        pytest.skip("no NVRTC library")
+        pytest.skip("no library for the compilation")
     source = kernel_source(BOUNDS[0])
     dims, units = 3, (1, 8, 38, 2, 8, 19)
     code = flow_code(
         *(dims, 0, 0.0, (0, 1, 2, 2, 0, 1), (2, 1), units, 4, 48 * 1024)
     )
-    for function in ("flow_forward", "flow_backward"):
-        name = kernel_name(function, torch.float32, "rqs", 6, False)
-        flow_source = kernel_source(BOUNDS[0], code.constants)
-        binary, lowered_name = compile_kernel(flow_source, name, "sm_80")
+    flow_source = kernel_source(BOUNDS[0], code.constants)
+    names = [
+        kernel_name(function, torch.float32, "rqs", 6, False)
+        for function in ("flow_forward", "flow_backward")
+    ]
+    for name in (*names, "flow_reduce<float>"):
+        binary, lowered_name = compile_kernel(flow_source, name, architecture)
         assert lowered_name.encode() in binary
     for spline, function in itertools.product(
         SPLINE_PARAMS, ("spline_forward", "spline_backward")
     ):
         name = kernel_name(function, torch.float32, spline, 10, True)
-        binary, lowered_name = compile_kernel(source, name, "sm_80")
+        binary, lowered_name = compile_kernel(source, name, architecture)
         assert lowered_name.encode() in binary
     with pytest.raises(RuntimeError, match="Compilation of unknown failed"):
-        compile_kernel(source, "unknown", "sm_80")
+        compile_kernel(source, "unknown", architecture)
 
 
 def assert_same_results_gpu(flows, n, kernels):

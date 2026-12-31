@@ -313,7 +313,7 @@ template <class T, class Spline, int BINS, bool INVERSE> struct Worker {
 // sorted is false, order contains the indices of the samples. If save is not zero, the inputs of all blocks
 // are stored in the array inputs with the shape (n, BLOCKS, DIMS)
 template <class T, class Spline, int BINS, bool INVERSE>
-__global__ void flow_forward(
+MADNIS_KERNEL(config::THREADS) void flow_forward(
     const int* chunks, int sorted, const long long* order, int channels, const T* params, const T* x, const T* c,
     T* out, T* logdet, int save, T* inputs
 ) {
@@ -340,7 +340,7 @@ __global__ void flow_forward(
 // Every thread block evaluates several chunks, and stores the sum of the gradients of the parameters in its
 // own part of grads, with the shape (thread blocks, PARAMS)
 template <class T, class Spline, int BINS, bool INVERSE>
-__global__ void flow_backward(
+MADNIS_KERNEL(config::THREADS) void flow_backward(
     const int* chunks, int sorted, const long long* order, int channels, const T* params, const T* inputs,
     const T* c, const T* grad_out, const T* grad_logdet, T* grad_x, T* grad_c, T* grads
 ) {
@@ -367,7 +367,8 @@ __global__ void flow_backward(
 
 // Sums the gradients from flow_backward over the thread blocks first[channel], ..., first[channel + 1] - 1
 // for every channel. The result has the same order as the parameters, with one thread per number
-template <class T> __global__ void flow_reduce(int size, int channels, const int* first, const T* grads, T* out) {
+template <class T>
+MADNIS_KERNEL(MADNIS_BLOCK_SIZE) void flow_reduce(int size, int channels, const int* first, const T* grads, T* out) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= size) return;
     int k = 0;
