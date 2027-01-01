@@ -491,7 +491,7 @@ class VegasPreTraining:
                 samples.func_vals, samples.channels, samples.alphas
             )
             f_true = alphas * samples.func_vals
-            f_div_q = f_true.detach() / samples.q_sample
+            f_div_q = f_true.detach().double() / samples.q_sample
             channels = (
                 samples.channels
                 if samples.integration_channels is None
@@ -512,9 +512,10 @@ class VegasPreTraining:
                 / counts
             )
         else:
-            means = samples.weights.mean(dim=0, keepdim=True)
-            counts = torch.full((1,), samples.weights.shape[0], device=means.device)
-            variances = samples.weights.var(dim=0, keepdim=True)
+            weights = samples.weights.double()
+            means = weights.mean(dim=0, keepdim=True)
+            counts = torch.full((1,), weights.shape[0], device=means.device)
+            variances = weights.var(dim=0, keepdim=True)
         return means, variances, counts
 
     def integrate(self, n: int) -> tuple[float, float]:

@@ -100,15 +100,15 @@ def _stratified_variance_channels(
         computed stratified variance
     """
     counts = torch.bincount(channels)
+    # normalize the integrand first, so that the result does not depend on its units
+    abs_weights = f_true.detach().abs() / q_sample
+    f_true = f_true / _channel_mean(abs_weights, channels, counts).sum()
     mean = _channel_mean(f_true / q_sample, channels, counts)
     sq = (f_true / q_test - mean.index_select(0, channels)) ** 2
     variance = _channel_mean(sq * q_test / q_sample, channels, counts)
     stddev = torch.sqrt(variance + dtype_epsilon(f_true))
     # only sum over the channels that contain samples
-    stddev_sum = torch.where(counts > 0, stddev, 0.0).sum()
-    abs_weights = f_true.detach().abs() / q_sample
-    abs_integral = _channel_mean(abs_weights, channels, counts).sum()
-    return (stddev_sum / abs_integral) ** 2
+    return torch.where(counts > 0, stddev, 0.0).sum() ** 2
 
 
 def stratified_variance(
@@ -134,7 +134,7 @@ def stratified_variance(
         q_sample = q_test
     if channels is None:
         abs_integral = torch.mean(f_true.detach().abs() / q_sample)
-        return _variance(f_true, q_test, q_sample) / abs_integral.square()
+        return _variance(f_true / abs_integral, q_test, q_sample)
 
     return _stratified_variance_channels(f_true, q_test, q_sample, channels)
 
@@ -165,9 +165,9 @@ def stratified_variance_softclip(
         q_sample = q_test
     if channels is None:
         norm = torch.mean(f_true.detach().abs() / q_sample)
-        f_true = softclip(f_true / q_sample / norm, threshold) * q_sample * norm
+        f_true = softclip(f_true / q_sample / norm, threshold) * q_sample
         abs_integral = torch.mean(f_true.detach().abs() / q_sample)
-        return _variance(f_true, q_test, q_sample) / abs_integral.square()
+        return _variance(f_true / abs_integral, q_test, q_sample)
 
     abs_weights = f_true.detach().abs() / q_sample
     norm = _channel_mean(abs_weights, channels, torch.bincount(channels))[channels]
@@ -192,8 +192,10 @@ def variance(
     Returns:
         computed variance
     """
-    abs_integral = torch.mean(f_true.detach().abs() / q_sample) + dtype_epsilon(f_true)
-    return _variance(f_true, q_test, q_sample) / abs_integral.square()
+    abs_integral = torch.mean(f_true.detach().abs() / q_sample)
+    # the variance is zero for channels without contributions
+    abs_integral = abs_integral.clamp(min=torch.finfo(f_true.dtype).tiny)
+    return _variance(f_true / abs_integral, q_test, q_sample)
 
 
 def _variance(

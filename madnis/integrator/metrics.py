@@ -209,7 +209,7 @@ def integration_metrics(
     """
     channel_square_errors = channel_variances / channel_counts
     integral = channel_means.sum().item()
-    integral_abs = max(abs(integral), 1e-15)
+    integral_abs = max(abs(integral), 1e-300)
     count = channel_counts.sum().item()
     error = channel_square_errors.nansum().sqrt().item()
     channel_stddevs = channel_variances.nan_to_num().sqrt()
@@ -222,7 +222,7 @@ def integration_metrics(
         rel_error=error / integral_abs,
         rel_stddev=error * math.sqrt(count) / integral_abs,
         rel_stddev_opt=(channel_stddevs.sum() * channel_stddevs).sum().sqrt().item()
-        / integral,
+        / integral_abs,
         channel_counts=channel_counts.tolist(),
         channel_integrals=channel_means.tolist(),
         channel_errors=channel_errors.tolist(),
