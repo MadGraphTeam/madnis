@@ -8,7 +8,13 @@ import signal
 import pytest
 import torch
 
-from madnis.integrator import ChannelGrouping, Integrand, Integrator, SampleBatch
+from madnis.integrator import (
+    ChannelGrouping,
+    Integrand,
+    Integrator,
+    SampleBatch,
+    VegasPreTraining,
+)
 from madnis.integrator.losses import (
     kl_divergence,
     kl_divergence_softclip,
@@ -739,3 +745,50 @@ def test_sample_batch_does_not_copy():
     double = SampleBatch.cat([batch, batch])
     assert torch.equal(double.x, torch.cat((x, x)))
     assert double.y is None
+
+
+@pytest.mark.parametrize("loss", [None, stratified_variance, variance])
+@pytest.mark.parametrize("channels", [None, 3])
+def test_independent_of_units(channels, loss):
+    """Cross sections in natural units can be very small"""
+    results = []
+    for scale in (1.0, 1e-30, 1e30):
+        torch.manual_seed(0)
+        integrator = Integrator(
+            Integrand(
+                lambda x, c=None: scale * two_peaks(x), 2, channel_count=channels
+            ),
+            loss=loss,
+            buffer_capacity=1000,
+            buffered_steps=1,
+            dtype=torch.float32,
+        )
+        for _ in range(10):
+            status = integrator.train_step()
+        assert integrator.integration_history.buffer1.dtype == torch.float64
+        vegas = VegasPreTraining(integrator)
+        vegas.train([500, 500])
+        metrics = integrator.integration_metrics(1000)
+        numbers = [*integrator.integral(), *integrator.integrate(1000)]
+        numbers += [*vegas.integrate(1000), metrics.integral, metrics.error]
+        numbers = [number / scale for number in numbers]
+        numbers += [status.loss, metrics.rel_error, metrics.rel_stddev_opt]
+        results.append(numbers)
+    assert min(results[0]) > 1e-4
+    assert results[1] == pytest.approx(results[0], rel=1e-3)
+    assert results[2] == pytest.approx(results[0], rel=1e-3)
+
+
+@pytest.mark.parametrize("channels", [None, 3])
+def test_zero_integrand(channels):
+    integrator = Integrator(
+        Integrand(lambda x, c=None: 0 * x[:, 0], 2, channel_count=channels)
+    )
+    weights = [param.clone() for param in integrator.parameters()]
+    with pytest.warns(UserWarning, match="nan batch"):
+        status = integrator.train_step()
+    assert math.isnan(status.loss)
+    assert status.integration.integral == 0.0
+    assert status.integration.rel_error == 0.0
+    for before, after in zip(weights, integrator.parameters()):
+        assert torch.equal(before, after)

@@ -96,6 +96,17 @@ def test_default_dtypes():
     assert buffer.size == 2
 
 
+def test_double_precision_is_kept():
+    buffer = Buffer(3, [(), (), ()], dtypes=[torch.float64, None, torch.int64])
+    small = torch.tensor([1e-100], dtype=torch.float64)
+    buffer.store(small, torch.ones(1), torch.ones(1, dtype=torch.int64))
+    for dtype in (torch.float32, torch.float16):
+        buffer.to(dtype)
+        dtypes = [tensor.dtype for tensor in buffer]
+        assert dtypes == [torch.float64, dtype, torch.int64]
+        assert next(iter(buffer)).item() == 1e-100
+
+
 def make_channel_buffer(channels: int = 3, capacity: int = 4) -> ChannelBuffer:
     return ChannelBuffer(
         channels, capacity, [(2,), None, ()], dtypes=[None, None, torch.int64]

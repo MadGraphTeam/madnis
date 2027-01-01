@@ -38,6 +38,9 @@ class Buffer(nn.Module):
                 persistent,
             )
             self.keys.append(key)
+        self.double_keys = [
+            key for key, dtype in zip(self.keys, dtypes) if dtype == torch.float64
+        ]
         self.capacity = capacity
         self.register_buffer(
             "_size", torch.zeros((), dtype=torch.int64), persistent=persistent
@@ -45,6 +48,21 @@ class Buffer(nn.Module):
         self.register_buffer(
             "_store_index", torch.zeros((), dtype=torch.int64), persistent=persistent
         )
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], *args, **kwargs):
+        """
+        Moves or converts the tensors. Tensors with the explicit dtype float64 keep their precision
+        if the module is converted to another dtype, except on MPS devices, which do not support it.
+        """
+        doubles = {key: getattr(self, key) for key in self.double_keys}
+        for key, tensor in doubles.items():
+            setattr(self, key, tensor.float())
+        super()._apply(fn, *args, **kwargs)
+        for key, tensor in doubles.items():
+            device = getattr(self, key).device
+            if device.type != "mps":
+                setattr(self, key, tensor.to(device))
+        return self
 
     @property
     def size(self) -> int:

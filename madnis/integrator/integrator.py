@@ -598,7 +598,8 @@ class Integrator(nn.Module):
         self.integration_history = Buffer(
             integration_history_length,
             [hist_shape, hist_shape, hist_shape],
-            dtypes=[None, None, torch.int64],
+            # the square of a small integrand cannot be represented in single precision
+            dtypes=[torch.float64, torch.float64, torch.int64],
         )
         self.step = 0
         self.step_type_count = 0
@@ -870,6 +871,7 @@ class Integrator(nn.Module):
             record.weight_channels = channels
             record.zero_counts = zero_counts
             record.collect_weights = False
+        f_div_q = f_div_q.to(self.integration_history.buffer0.dtype)
         means = torch.bincount(
             channels, weights=f_div_q, minlength=n_channels
         ) / counts.clip(min=1)
