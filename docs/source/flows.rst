@@ -134,8 +134,15 @@ sub-networks. The defaults for the subnet size are relatively small, so making t
 layers and units larger can often lead to improvements. Alternatively, custom sub-networks can be
 constructed by passing a function to the ``subnet_constructor`` argument. The arguments ``bins``,
 ``spline_bounds``, ``min_bin_width``, ``min_bin_height`` and ``min_bin_derivative`` determine the
-hyperparameters of the rational quadratic spline transformation that is the core of the normalizing
-flows used in MadNIS.
+hyperparameters of the spline transformation that is the core of the normalizing flows used in
+MadNIS. The type of the spline is given by the argument ``spline``:
+
+- ``"rqs"``: rational quadratic splines, the default. They have a smooth density and are the most
+  flexible choice, for example for narrow peaks.
+- ``"quadratic"``: quadratic splines, where the density is linear in every bin and continuous. They
+  have fewer parameters, so they are faster for the same number of bins.
+- ``"affine"``: affine splines with bins of equal width, where the density is constant in every bin.
+  They are the fastest choice, but much less precise.
 
 The argument ``channels`` can be used to specify the number of channels and build a
 multi-channel flow, i.e. multiple independent flows that share the same architecture and can
@@ -146,3 +153,38 @@ argument has to be given when the methods :py:meth:`sample <madnis.nn.Flow.sampl
 allows to add an additional transformation (or one tranformation per channel in the
 multi-channel case). For example, this can be used to add preprocessing steps as part of the
 normalizing flow.
+
+Speed
+-----
+
+On CPUs, the flows are evaluated with C++ kernels, see :doc:`installation`, and on NVIDIA GPUs with CUDA
+kernels. They support subnets with ReLU or leaky ReLU activation. For other subnets, only the splines are
+evaluated with the kernels, and the subnets with PyTorch.
+
+On CPUs, large matrix products are left to the library that is also used by PyTorch, i.e. Accelerate on
+macOS and MKL on Intel and AMD processors. The CUDA kernels are compiled when they are used for the first
+time, which takes a few seconds. This needs torch 2.8 or later, but not the CUDA toolkit. For subnets
+with more than 128 hidden nodes in single precision, or 64 in double precision, they are only used for the
+splines, because the matrix products of PyTorch are faster then.
+
+The argument ``native`` of the flow controls the use of the kernels:
+
+- ``native=None`` is the default. It uses the kernels if they are available, except on AMD GPUs.
+- ``native=True`` raises an error if there are no kernels for the device.
+- ``native=False`` only uses PyTorch. This is needed to compute second derivatives.
+
+The CUDA kernels can also be used on AMD GPUs with ``native=True``, which needs torch 2.10 or later. They are
+compiled as HIP code then. This is experimental, because it was not tested on these GPUs yet.
+
+For a MadNIS training, the arguments are passed to the flow with ``flow_kwargs``:
+
+.. code-block:: python
+
+    from madnis.integrator import Integrator
+
+    integrator = Integrator(
+        lambda x: (3 * x**2).prod(dim=1),
+        dims=3,
+        flow_kwargs={"spline": "quadratic", "bins": 20},
+    )
+    integrator.train(10)

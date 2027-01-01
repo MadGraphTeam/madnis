@@ -520,6 +520,14 @@ def test_sample_single_channel():
     assert (samples.channels == 1).all()
 
 
+def test_default_optimizer():
+    """Adam updates the parameters of the flow and the channel weight network"""
+    integrator = Integrator(peak, dims=2)
+    trained = [p for g in integrator.optimizer.param_groups for p in g["params"]]
+    assert isinstance(integrator.optimizer, torch.optim.Adam)
+    assert {id(p) for p in trained} == {id(p) for p in integrator.flow.parameters()}
+
+
 def test_custom_optimizer_and_device():
     torch.manual_seed(0)
     integrator = Integrator(
@@ -719,3 +727,15 @@ def test_sample_batch_cat_adds_zero_counts():
     cat = SampleBatch.cat(batches)
     assert len(cat.x) == 7
     assert cat.zero_counts.tolist() == [4, 6]
+
+
+def test_sample_batch_does_not_copy():
+    x, q, f = torch.rand(10, 2), torch.rand(10), torch.rand(10)
+    batch = SampleBatch(x, None, q, f, None)
+    assert next(iter(batch)) is x
+    assert batch.map(lambda t: t).func_vals is f
+    # the result does not share its memory with the integrand
+    assert SampleBatch.cat([batch]).x is not x
+    double = SampleBatch.cat([batch, batch])
+    assert torch.equal(double.x, torch.cat((x, x)))
+    assert double.y is None
