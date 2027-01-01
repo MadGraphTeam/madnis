@@ -49,7 +49,10 @@ setup(
         Extension(
             f"madnis.native._kernels_{version}",
             sources=["madnis/native/kernels.cpp"],
-            depends=[f"madnis/native/{name}.h" for name in ("transforms", "sampler", "madnis")],
+            depends=[
+                f"madnis/native/{name}.h"
+                for name in ("transforms", "sampler", "trainer", "madnis")
+            ],
             extra_compile_args=FLAGS + flags,
             language="c++",
             optional=True,

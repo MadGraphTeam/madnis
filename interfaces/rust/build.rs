@@ -22,7 +22,7 @@ fn main() {
         build.flag(format!("-march={arch}"));
     }
     build.compile("madnis");
-    for file in ["kernels.cpp", "transforms.h", "sampler.h", "madnis.h"] {
+    for file in ["kernels.cpp", "transforms.h", "sampler.h", "trainer.h", "madnis.h"] {
         println!("cargo:rerun-if-changed={source}/{file}");
     }
     println!("cargo:rerun-if-env-changed=MADNIS_ARCH");

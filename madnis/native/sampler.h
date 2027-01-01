@@ -1,5 +1,5 @@
-// Implementation of the interface in madnis.h: reads a trained flow from a file and evaluates it. This
-// file is included at the end of kernels.cpp.
+// Implementation of the sampler in madnis.h: reads a flow from a file and evaluates it. This file is
+// included at the end of kernels.cpp.
 
 #include <fstream>
 #include <stdexcept>
@@ -58,15 +58,51 @@ private:
     std::size_t used_ = 0;
 };
 
+// writes numbers in the same format
+class Writer {
+public:
+    explicit Writer(const std::string& path) : path_(path), file_(path, std::ios::binary) {}
+    void text(const std::string& value) { file_.write(value.data(), std::streamsize(value.size())); }
+    void integers(const std::vector<int64_t>& values) { put(values); }
+    template <class T> void numbers(const std::vector<T>& values) {
+        put(std::vector<double>(values.begin(), values.end()));
+    }
+    void finish() {
+        file_.close();
+        if (!file_) throw std::runtime_error("Could not write " + path_);
+    }
+
+private:
+    template <class T> void put(const std::vector<T>& values) {
+        file_.write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(T)));
+    }
+    std::string path_;
+    std::ofstream file_;
+};
+
 // weights and biases of several layers in single and double precision
 struct Parameters {
     std::vector<std::vector<double>> values64;
     std::vector<std::vector<float>> values32;
     std::vector<const void*> pointers64, pointers32;
 
-    void read(Reader& reader, std::size_t n) { values64.push_back(reader.get<double>(n)); }
-    void finish() {
-        for (const auto& values : values64) values32.emplace_back(values.begin(), values.end());
+    void add(std::vector<double> values) {
+        values32.emplace_back(values.begin(), values.end());
+        values64.push_back(std::move(values));
+    }
+    template <class T> std::vector<std::vector<T>>& values() {
+        if constexpr (std::is_same<T, double>::value) return values64;
+        else return values32;
+    }
+    // the values in one precision were changed, so the other ones are set to the same numbers
+    template <class T> void update() {
+        using Other = std::conditional_t<std::is_same<T, double>::value, float, double>;
+        for (std::size_t l = 0; l < values64.size(); ++l)
+            std::copy(values<T>()[l].begin(), values<T>()[l].end(), values<Other>()[l].begin());
+    }
+    void link() {
+        pointers64.clear();
+        pointers32.clear();
         for (const auto& values : values64) pointers64.push_back(values.data());
         for (const auto& values : values32) pointers32.push_back(values.data());
     }
@@ -95,22 +131,40 @@ template <class T> void* find_gemm() {
 
 } // namespace
 
-struct madnis_sampler {
+namespace madnis {
+
+// Flow and channel weight network
+struct Model {
     MadnisFlow flow{};
-    int channels;
+    int channels = 0;
     std::vector<int64_t> indices, flow_channel;
     std::vector<int32_t> trafo_dims, units;
-    madnis::Parameters weights, biases;
-    std::vector<double> channel_probs, cumulative_probs;
+    Parameters weights, biases;
+    std::vector<double> channel_probs; // not normalized
     // channel weight network
-    int weight_layers;
-    double weight_slope;
+    int weight_layers = 0;
+    double weight_slope = 0;
     std::vector<int64_t> weight_units;
     std::vector<double> active; // one for channels that are used, zero for dropped channels
-    madnis::Parameters cw_weights, cw_biases;
+    Parameters cw_weights, cw_biases;
 
-    explicit madnis_sampler(const std::string& path) {
-        using madnis::Reader;
+    int params() const {
+        int params = 0;
+        dispatch<float>(flow.spline, [&](auto* spline) {
+            params = std::remove_pointer_t<decltype(spline)>::params(flow.bins);
+        });
+        return params;
+    }
+    // input features of the subnet of block k
+    int subnet_inputs(int k) const { return flow.dims - trafo_dims[k] + (flow.dims == 1) + flow.dims_c; }
+    // number of weights and biases of layer l of the subnet of block k
+    std::pair<std::size_t, std::size_t> layer_size(int k, int l) const {
+        const int32_t* n = units.data() + k * (flow.layers + 1) + l;
+        const std::size_t n_out = std::size_t(flow.channels) * n[1];
+        return {n_out * n[0], n_out};
+    }
+
+    explicit Model(const std::string& path) {
         Reader reader(path);
         if (reader.text(8) != "MADNIS01")
             throw std::runtime_error(path + " was not written by this version of MadNIS");
@@ -124,7 +178,6 @@ struct madnis_sampler {
         flow.channels = reader.integer(1, big);
         channels = int(reader.integer(1, big));
         weight_layers = int(reader.integer(0, big));
-        flow.threads = 1;
         const auto numbers = reader.get<double>(7);
         std::tie(flow.low, flow.high, flow.min_width, flow.min_height, flow.min_derivative) =
             std::make_tuple(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4]);
@@ -132,50 +185,96 @@ struct madnis_sampler {
         weight_slope = numbers[6];
 
         const int layers = flow.layers, dims = flow.dims;
-        int params = 0;
-        dispatch<float>(flow.spline, [&](auto* spline) {
-            params = std::remove_pointer_t<decltype(spline)>::params(flow.bins);
-        });
         indices = reader.get<int64_t>(std::size_t(flow.blocks) * dims);
         for (int64_t i : indices) Reader::check(i >= 0 && i < dims);
         for (int k = 0; k < flow.blocks; ++k) trafo_dims.push_back(int32_t(reader.integer(0, dims)));
         for (int k = 0; k < flow.blocks; ++k) {
             for (int l = 0; l <= layers; ++l) units.push_back(int32_t(reader.integer(0, big)));
-            const int n_in = dims - trafo_dims[k] + (dims == 1) + flow.dims_c;
-            Reader::check(units[k * (layers + 1)] == n_in && units.back() == int64_t(trafo_dims[k]) * params);
+            Reader::check(units[k * (layers + 1)] == subnet_inputs(k));
+            Reader::check(units.back() == int64_t(trafo_dims[k]) * params());
         }
         for (int i = 0; i < channels; ++i) flow_channel.push_back(reader.integer(0, flow.channels - 1));
         channel_probs = reader.get<double>(channels);
-        double sum = 0;
-        for (double p : channel_probs) {
-            Reader::check(p >= 0);
-            cumulative_probs.push_back(sum += p);
-        }
-        Reader::check(sum > 0);
+        for (double p : channel_probs) Reader::check(p >= 0 && std::isfinite(p));
         for (int k = 0; k < flow.blocks; ++k)
             for (int l = 0; l < layers; ++l) {
-                const int32_t* n = units.data() + k * (layers + 1) + l;
-                weights.read(reader, std::size_t(flow.channels) * n[1] * n[0]);
-                biases.read(reader, std::size_t(flow.channels) * n[1]);
+                const auto size = layer_size(k, l);
+                weights.add(reader.get<double>(size.first));
+                biases.add(reader.get<double>(size.second));
             }
-        weights.finish();
-        biases.finish();
         if (weight_layers > 0) {
             for (int l = 0; l <= weight_layers; ++l) weight_units.push_back(reader.integer(1, big));
             Reader::check(weight_units.back() == channels);
             active = reader.get<double>(channels);
             for (int l = 0; l < weight_layers; ++l) {
-                cw_weights.read(reader, std::size_t(weight_units[l + 1]) * weight_units[l]);
-                cw_biases.read(reader, std::size_t(weight_units[l + 1]));
+                cw_weights.add(reader.get<double>(std::size_t(weight_units[l + 1]) * weight_units[l]));
+                cw_biases.add(reader.get<double>(std::size_t(weight_units[l + 1])));
             }
-            cw_weights.finish();
-            cw_biases.finish();
         }
         Reader::check(reader.finished());
+        link();
+    }
+    // the same format as in export.py
+    void save(const std::string& path) const {
+        Writer writer(path);
+        writer.text("MADNIS01");
+        writer.integers({flow.spline, flow.bins, flow.dims, flow.dims_c, flow.blocks, flow.layers});
+        writer.integers({flow.channels, channels, weight_layers});
+        writer.numbers<double>({flow.low, flow.high, flow.min_width, flow.min_height, flow.min_derivative});
+        writer.numbers<double>({flow.slope, weight_slope});
+        writer.integers(indices);
+        writer.integers({trafo_dims.begin(), trafo_dims.end()});
+        writer.integers({units.begin(), units.end()});
+        writer.integers(flow_channel);
+        writer.numbers(channel_probs);
+        for (std::size_t l = 0; l < weights.values64.size(); ++l) {
+            writer.numbers(weights.values64[l]);
+            writer.numbers(biases.values64[l]);
+        }
+        if (weight_layers > 0) {
+            writer.integers(weight_units);
+            writer.numbers(active);
+            for (int l = 0; l < weight_layers; ++l) {
+                writer.numbers(cw_weights.values64[l]);
+                writer.numbers(cw_biases.values64[l]);
+            }
+        }
+        writer.finish();
+    }
+    Model() = default;
+    Model(const Model& other) {
+        *this = other;
+        link();
+    }
+
+    // sets all pointers
+    void link() {
+        weights.link();
+        biases.link();
+        cw_weights.link();
+        cw_biases.link();
         flow.indices = indices.data();
         flow.trafo_dims = trafo_dims.data();
         flow.units = units.data();
         flow.gemm_min = 1 << 15;
+        flow.threads = std::max(flow.threads, 1);
+    }
+
+private:
+    Model& operator=(const Model&) = default;
+};
+
+} // namespace madnis
+
+struct madnis_sampler : madnis::Model {
+    std::vector<double> cumulative_probs;
+
+    explicit madnis_sampler(const madnis::Model& model) : Model(model) {
+        // all variances are zero if the integrand is constant
+        const bool valid = *std::max_element(channel_probs.begin(), channel_probs.end()) > 0;
+        if (!valid) std::fill(channel_probs.begin(), channel_probs.end(), 1.0);
+        cumulative_probs.resize(channels);
+        std::partial_sum(channel_probs.begin(), channel_probs.end(), cumulative_probs.begin());
     }
 };
 
@@ -220,62 +319,119 @@ void evaluate(
     for (int64_t i = 0; i < n; ++i) prob[i] = std::exp(sign * prob[i]);
 }
 
+// Channel weight network for chunks of samples, with the same memory layout as the flow
+template <class T> struct WeightNetwork : Layers<T> {
+    using typename Layers<T>::V;
+    using typename Layers<T>::M;
+    using Layers<T>::W;
+    using Layers<T>::STRIDE;
+
+    const madnis::Model& model;
+    explicit WeightNetwork(const madnis::Model& m) : Layers<T>{find_gemm<T>(), 1 << 15, T(m.weight_slope)}, model(m) {}
+
+    struct Buffers {
+        std::vector<T*> h; // input of every layer, and the normalized channel weights
+        T *scale, *g, *next, *outer;
+        int m, vectors;
+    };
+    int units(int l) const { return int(model.weight_units[l]); }
+
+    // evaluates m samples. y and the prior channel weights start at the first one
+    Buffers forward(int m, const T* y, const T* prior) const {
+        const int layers = model.weight_layers, channels = model.channels;
+        const int64_t* n = model.weight_units.data();
+        const int64_t rows = std::accumulate(n, n + layers + 1, int64_t(0));
+        const int64_t max_units = *std::max_element(n, n + layers + 1);
+        const std::size_t outer_size = std::size_t(max_units + W) * (CHUNK + MADNIS_ROWS);
+        arena.reset(((rows + 2 * max_units + 1) * STRIDE + outer_size) * sizeof(T) + std::size_t(layers + 5) * 128);
+        Buffers b;
+        b.m = m;
+        b.vectors = (m + W - 1) / W;
+        for (int l = 0; l <= layers; ++l) b.h.push_back(arena.get<T>(std::size_t(STRIDE) * units(l)));
+        b.scale = arena.get<T>(STRIDE);
+        b.g = arena.get<T>(std::size_t(STRIDE) * max_units);
+        b.next = arena.get<T>(std::size_t(STRIDE) * max_units);
+        b.outer = arena.get<T>(outer_size);
+
+        // the last sample is used as padding
+        const int padded = b.vectors * W;
+        for (int k = 0; k < padded; ++k) {
+            const T* row = y + std::ptrdiff_t(std::min(k, m - 1)) * units(0);
+            for (int j = 0; j < units(0); ++j) b.h[0][std::ptrdiff_t(j) * STRIDE + k] = row[j];
+        }
+        for (int l = 0; l < layers; ++l) {
+            const T *w = model.cw_weights.layer<T>(l), *bias = model.cw_biases.layer<T>(l);
+            this->multiply(units(l + 1), units(l), padded, w, false, bias, b.h[l], b.h[l + 1]);
+            if (l < layers - 1) this->activate(units(l + 1), b.vectors, b.h[l + 1]);
+        }
+
+        // softmax including the prior channel weights
+        T* alpha = b.h[layers];
+        for (int v = 0; v < b.vectors; ++v) {
+            V max = M::load(alpha + v * W);
+            for (int j = 1; j < channels; ++j) {
+                const V value = M::load(alpha + std::ptrdiff_t(j) * STRIDE + v * W);
+                max = select(value > max, value, max);
+            }
+            for (int j = 0; j < channels; ++j) {
+                T* p = alpha + std::ptrdiff_t(j) * STRIDE + v * W;
+                M::store(p, vexp(V(M::load(p) - max)) * T(model.active[j]));
+            }
+        }
+        for (int k = 0; prior && k < padded; ++k) {
+            const T* row = prior + std::ptrdiff_t(std::min(k, m - 1)) * channels;
+            for (int j = 0; j < channels; ++j) alpha[std::ptrdiff_t(j) * STRIDE + k] *= row[j];
+        }
+        for (int v = 0; v < b.vectors; ++v) {
+            V sum = {};
+            for (int j = 0; j < channels; ++j) sum += M::load(alpha + std::ptrdiff_t(j) * STRIDE + v * W);
+            const V norm = T(1) / select(sum > 0, sum, V(V{} + T(1)));
+            for (int j = 0; j < channels; ++j) {
+                T* p = alpha + std::ptrdiff_t(j) * STRIDE + v * W;
+                M::store(p, M::load(p) * norm);
+            }
+        }
+        return b;
+    }
+
+    // adds to the gradients of the weights, for the gradients grad of the weight of the given channel
+    void backward(const Buffers& b, const int64_t* channel, const T* grad, T* const* gw, T* const* gb) const {
+        const int layers = model.weight_layers, channels = model.channels;
+        const T* alpha = b.h[layers];
+        T *g = b.g, *next = b.next;
+        std::fill(b.scale, b.scale + STRIDE, T(0));
+        for (int k = 0; k < b.m; ++k) b.scale[k] = grad[k] * alpha[channel[k] * STRIDE + k];
+        for (int j = 0; j < channels; ++j)
+            for (int v = 0; v < b.vectors; ++v) {
+                const std::ptrdiff_t i = std::ptrdiff_t(j) * STRIDE + v * W;
+                M::store(g + i, -M::load(alpha + i) * M::load(b.scale + v * W));
+            }
+        for (int k = 0; k < b.m; ++k) g[channel[k] * STRIDE + k] += b.scale[k];
+        for (int l = layers - 1; l >= 0; --l) {
+            this->backward_parameters(units(l + 1), units(l), b.m, b.vectors, g, b.h[l], gw[l], gb[l], b.outer);
+            if (l == 0) break;
+            this->backward_input(units(l + 1), units(l), b.vectors, model.cw_weights.layer<T>(l), g, b.h[l], true, next);
+            std::swap(g, next);
+        }
+    }
+};
+
 template <class T>
-void channel_weights(const madnis_sampler& s, int64_t n, const T* y, const T* prior, T* alpha) {
-    const int channels = s.channels, layers = s.weight_layers;
+void channel_weights(const madnis::Model& model, int64_t n, const T* y, const T* prior, T* alpha) {
+    const int channels = model.channels, layers = model.weight_layers;
     if (layers == 0) {
         if (prior) std::copy(prior, prior + n * channels, alpha);
         else std::fill(alpha, alpha + n * channels, T(1) / T(channels));
         return;
     }
-    using M = Matrix<T>;
-    using V = typename Simd<T>::V;
-    const int64_t* units = s.weight_units.data();
-    const int64_t max_units = *std::max_element(units, units + layers + 1);
-    parallel(s.flow.threads, (n + CHUNK - 1) / CHUNK, nullptr, [&](int64_t i) {
+    const WeightNetwork<T> network(model);
+    parallel(model.flow.threads, (n + CHUNK - 1) / CHUNK, nullptr, [&](int64_t i) {
         const int64_t begin = i * CHUNK;
-        const int m = int(std::min<int64_t>(CHUNK, n - begin)), vectors = (m + M::W - 1) / M::W;
-        arena.reset(std::size_t(2 * max_units + 2) * M::STRIDE * sizeof(T) + 512);
-        T *h = arena.get<T>(std::size_t(max_units) * M::STRIDE), *next = arena.get<T>(std::size_t(max_units) * M::STRIDE);
-        for (int j = 0; j < units[0]; ++j)
-            for (int k = 0; k < vectors * M::W; ++k)
-                h[std::ptrdiff_t(j) * M::STRIDE + k] = y[(begin + std::min(k, m - 1)) * units[0] + j];
-        const T slope = T(s.weight_slope);
-        for (int l = 0; l < layers; ++l) {
-            const int n_in = int(units[l]), n_out = int(units[l + 1]);
-            M::multiply(
-                n_out, n_in, vectors, s.cw_weights.layer<T>(l), n_in, 1, s.cw_biases.layer<T>(l), h, M::STRIDE, next, M::STRIDE
-            );
-            std::swap(h, next);
-            if (l == layers - 1) break;
-            for (int j = 0; j < n_out; ++j)
-                for (int v = 0; v < vectors; ++v) {
-                    T* p = h + std::ptrdiff_t(j) * M::STRIDE + v * M::W;
-                    const V value = M::load(p);
-                    M::store(p, select(value > 0, value, V(value * slope)));
-                }
-        }
-        // softmax including the prior channel weights
-        for (int v = 0; v < vectors; ++v) {
-            V max = M::load(h + v * M::W);
-            for (int j = 1; j < channels; ++j) {
-                const V value = M::load(h + std::ptrdiff_t(j) * M::STRIDE + v * M::W);
-                max = select(value > max, value, max);
-            }
-            for (int j = 0; j < channels; ++j) {
-                T* p = h + std::ptrdiff_t(j) * M::STRIDE + v * M::W;
-                M::store(p, vexp(V(M::load(p) - max)));
-            }
-        }
-        for (int k = 0; k < m; ++k) {
-            const T* a = prior ? prior + (begin + k) * channels : nullptr;
-            T* out = alpha + (begin + k) * channels;
-            T sum = 0;
+        const int m = int(std::min<int64_t>(CHUNK, n - begin));
+        const auto b = network.forward(m, y + begin * network.units(0), prior ? prior + begin * channels : nullptr);
+        for (int k = 0; k < m; ++k)
             for (int j = 0; j < channels; ++j)
-                sum += out[j] = h[std::ptrdiff_t(j) * M::STRIDE + k] * T(s.active[j]) * (a ? a[j] : T(1));
-            if (sum > 0)
-                for (int j = 0; j < channels; ++j) out[j] /= sum;
-        }
+                alpha[(begin + k) * channels + j] = b.h[layers][std::ptrdiff_t(j) * network.STRIDE + k];
     });
 }
 
@@ -285,7 +441,7 @@ extern "C" {
 
 int madnis_load(const char* path, madnis_sampler** sampler) {
     *sampler = nullptr;
-    return guard([&] { *sampler = new madnis_sampler(path); });
+    return guard([&] { *sampler = new madnis_sampler(madnis::Model(path)); });
 }
 void madnis_free(madnis_sampler* sampler) { delete sampler; }
 const char* madnis_error(void) { return last_error.c_str(); }

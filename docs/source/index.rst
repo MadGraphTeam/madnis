@@ -49,6 +49,7 @@ If you use this code or parts of it, please cite:
    integration-settings
    flows
    sampler
+   trainer
 
 .. toctree::
    :maxdepth: 1

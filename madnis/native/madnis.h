@@ -1,11 +1,13 @@
 /*
-Interface to sample from a trained MadNIS flow without python.
+Interface to train MadNIS flows and to sample from them without python.
 
-The file is written with Integrator.export or Flow.export in python. The library has no dependencies.
-Arrays are stored sample by sample, i.e. x[i * dims + j] is component j of sample i, which is x(j, i)
-in Fortran. Channels are counted from zero. All functions that return an int return zero on success,
-and madnis_error describes what went wrong otherwise. Except for madnis_set_threads, a sampler is never
-changed, so that it can be used by several threads at the same time.
+The library has no dependencies. Arrays are stored sample by sample, i.e. x[i * dims + j] is component j of
+sample i, which is x(j, i) in Fortran. Channels are counted from zero. All functions that return an int
+return zero on success, and madnis_error describes what went wrong otherwise.
+
+The flow of a sampler comes from a trainer, or from a file that was written by a trainer or with
+Integrator.export or Flow.export in python. Except for madnis_set_threads, a sampler is never changed, so
+that it can be used by several threads at the same time.
 
 For one channel, the integral of f is the mean of f(x) / prob. For several channels i with the channel
 weights alpha_i(x), it is the mean of alpha_i(x) f(x) / (prob * P_i), where P_i is the probability to
@@ -73,15 +75,85 @@ MADNIS_API int madnis_channel_weights(const madnis_sampler* sampler, int64_t n, 
 MADNIS_API int madnis_channel_weights_f32(const madnis_sampler* sampler, int64_t n, const float* y, const float* prior,
                                           float* alpha);
 
+/*
+Training of a flow. The program asks for points, evaluates its function f(x) and returns the values:
+  madnis_trainer* trainer;
+  madnis_trainer_create(dims, channels, "units=64", &trainer);
+  for (int step = 0; step < 1000; ++step) {
+      madnis_trainer_sample(trainer, n, x, channel);
+      ... compute f ...
+      madnis_trainer_train(trainer, n, f, NULL, NULL, NULL);
+  }
+  madnis_trainer_save(trainer, "flow.madnis");
+In contrast to a sampler, a trainer can only be used by one thread at a time.
+
+The options are a list like "units=64 learning_rate=3e-4", or NULL:
+  learning_rate  of the Adam optimizer, 1e-3 by default
+  threads        1 by default
+  seed           for the initial flow and the points, 0 by default
+  precision      single (default) or double, used inside of the library
+  loss           kl (default for one channel) or variance (default for several channels). The channel
+                 weights are only trained with variance
+  buffer         number of points per channel that are stored for madnis_trainer_replay, 0 by default
+  history        number of training steps used for the integral and the channel probabilities, 20 by default
+and for a new flow, with the same default values as in python:
+  units, layers  size of the subnets, 32 and 3
+  bins           number of spline bins, 10
+  spline         rqs, quadratic or affine
+  weight_dims    input dimension of the channel weights, by default the dimension of x. 0 for channel
+                 weights that are not trained
+  weight_units, weight_layers  size of the channel weight network, 32 and 3
+*/
+typedef struct madnis_trainer madnis_trainer;
+
+/* a new flow, or one from a file to continue its training. The state of the optimizer is not in the file */
+MADNIS_API int madnis_trainer_create(int dims, int channels, const char* options, madnis_trainer** trainer);
+MADNIS_API int madnis_trainer_load(const char* path, const char* options, madnis_trainer** trainer);
+MADNIS_API void madnis_trainer_free(madnis_trainer* trainer);
+MADNIS_API int madnis_trainer_dims(const madnis_trainer* trainer);
+MADNIS_API int madnis_trainer_channels(const madnis_trainer* trainer);
+MADNIS_API int madnis_trainer_weight_dims(const madnis_trainer* trainer);
+MADNIS_API void madnis_trainer_set_learning_rate(madnis_trainer* trainer, double learning_rate);
+
+/*
+Samples the points for the next training step, with the same number of points in every channel.
+  x        shape (n, dims)
+  channel  channel of every point, shape (n), or NULL if there is only one channel
+*/
+MADNIS_API int madnis_trainer_sample(madnis_trainer* trainer, int64_t n, double* x, int64_t* channel);
+/*
+Does one training step for these points.
+  f      values of the function without the channel weights, shape (n). They can be zero, for example
+         because of cuts, but not infinite or NaN
+  y      input of the channel weights, shape (n, weight_dims), or NULL if it is x
+  prior  prior channel weights, shape (n, channels), or NULL
+  loss   value of the loss, or NULL if it is not needed. It is NaN if f is zero for all points
+*/
+MADNIS_API int madnis_trainer_train(madnis_trainer* trainer, int64_t n, const double* f, const double* y,
+                                    const double* prior, double* loss);
+/* Does one training step for n stored points of former steps, which saves evaluations of an expensive f */
+MADNIS_API int madnis_trainer_replay(madnis_trainer* trainer, int64_t n, double* loss);
+/* Integral of f and its error from the last training steps, to follow the training. Use a sampler for the
+   final result */
+MADNIS_API int madnis_trainer_integral(const madnis_trainer* trainer, double* integral, double* error);
+/* creates a sampler with the current flow, which is independent of the trainer */
+MADNIS_API int madnis_trainer_sampler(const madnis_trainer* trainer, madnis_sampler** sampler);
+MADNIS_API int madnis_trainer_save(const madnis_trainer* trainer, const char* path);
+
 #ifdef __cplusplus
 }
 
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace madnis {
+
+inline void check(int error) {
+    if (error) throw std::runtime_error(madnis_error());
+}
 
 /* The same for C++. Errors are exceptions, and the sampler is freed automatically */
 class Sampler {
@@ -92,6 +164,8 @@ public:
         sampler_.reset(sampler);
         madnis_set_threads(sampler, threads);
     }
+    // takes over a sampler of the C interface
+    explicit Sampler(madnis_sampler* sampler) : sampler_(sampler) {}
     int dims() const { return madnis_dims(get()); }
     int condition_dims() const { return madnis_condition_dims(get()); }
     int channels() const { return madnis_channels(get()); }
@@ -129,10 +203,57 @@ private:
     struct Free {
         void operator()(madnis_sampler* sampler) const { madnis_free(sampler); }
     };
-    static void check(int error) {
-        if (error) throw std::runtime_error(madnis_error());
-    }
     std::unique_ptr<madnis_sampler, Free> sampler_;
+};
+
+/* Training of a flow, see madnis_trainer_create for the options */
+class Trainer {
+public:
+    Trainer(int dims, int channels = 1, const std::string& options = "") {
+        madnis_trainer* trainer = nullptr;
+        check(madnis_trainer_create(dims, channels, options.c_str(), &trainer));
+        trainer_.reset(trainer);
+    }
+    explicit Trainer(const std::string& path, const std::string& options = "") {
+        madnis_trainer* trainer = nullptr;
+        check(madnis_trainer_load(path.c_str(), options.c_str(), &trainer));
+        trainer_.reset(trainer);
+    }
+    int dims() const { return madnis_trainer_dims(get()); }
+    int channels() const { return madnis_trainer_channels(get()); }
+    int weight_dims() const { return madnis_trainer_weight_dims(get()); }
+    void set_learning_rate(double learning_rate) { madnis_trainer_set_learning_rate(get(), learning_rate); }
+
+    void sample(int64_t n, double* x, int64_t* channel = nullptr) { check(madnis_trainer_sample(get(), n, x, channel)); }
+    double train(int64_t n, const double* f, const double* y = nullptr, const double* prior = nullptr) {
+        double loss;
+        check(madnis_trainer_train(get(), n, f, y, prior, &loss));
+        return loss;
+    }
+    double replay(int64_t n) {
+        double loss;
+        check(madnis_trainer_replay(get(), n, &loss));
+        return loss;
+    }
+    /* integral and error */
+    std::pair<double, double> integral() const {
+        std::pair<double, double> result;
+        check(madnis_trainer_integral(get(), &result.first, &result.second));
+        return result;
+    }
+    Sampler sampler() const {
+        madnis_sampler* sampler = nullptr;
+        check(madnis_trainer_sampler(get(), &sampler));
+        return Sampler(sampler);
+    }
+    void save(const std::string& path) const { check(madnis_trainer_save(get(), path.c_str())); }
+    madnis_trainer* get() const { return trainer_.get(); }
+
+private:
+    struct Free {
+        void operator()(madnis_trainer* trainer) const { madnis_trainer_free(trainer); }
+    };
+    std::unique_ptr<madnis_trainer, Free> trainer_;
 };
 
 } // namespace madnis

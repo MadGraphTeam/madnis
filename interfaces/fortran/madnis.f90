@@ -1,4 +1,5 @@
-! Samples from a trained MadNIS flow, see madnis/native/madnis.h for the definition of all arguments.
+! Trains MadNIS flows and samples from them, see madnis/native/madnis.h for the definition of all arguments
+! and for the options of the training.
 !
 ! Arrays have the shape (components, samples), and channels are counted from one. All subroutines have
 ! the optional argument ierr, which is not zero if something went wrong. Without it, the program is
@@ -8,7 +9,7 @@ module madnis
    use, intrinsic :: iso_fortran_env, only: error_unit
    implicit none
    private
-   public :: madnis_sampler, madnis_error_message
+   public :: madnis_sampler, madnis_trainer, madnis_error_message
 
    type :: madnis_sampler
       type(c_ptr), private :: handle = c_null_ptr
@@ -26,6 +27,25 @@ module madnis
       generic :: sample => sample_f64, sample_f32
       generic :: prob => prob_f64, prob_f32
       generic :: channel_weights => weights_f64, weights_f32
+   end type
+
+   type :: madnis_trainer
+      type(c_ptr), private :: handle = c_null_ptr
+      integer :: dims = 0        ! dimension of x
+      integer :: channels = 0    ! number of channels
+      integer :: weight_dims = 0 ! input dimension of the channel weights, or 0
+   contains
+      procedure :: create => trainer_create
+      procedure :: load => trainer_load
+      procedure :: free => trainer_free
+      procedure :: set_learning_rate => trainer_set_learning_rate
+      procedure :: sample => trainer_sample
+      procedure :: train => trainer_train
+      procedure :: replay => trainer_replay
+      procedure :: integral => trainer_integral
+      procedure :: get_sampler => trainer_get_sampler
+      procedure :: save => trainer_save
+      procedure, private :: start => trainer_start
    end type
 
    interface
@@ -115,6 +135,73 @@ module madnis
          integer(c_int64_t), value :: n
          real(c_float), intent(in) :: y(*)
          real(c_float), intent(out) :: alpha(*)
+      end function
+      integer(c_int) function c_trainer_create(dims, channels, options, trainer) bind(c, name="madnis_trainer_create")
+         import
+         integer(c_int), value :: dims, channels
+         character(kind=c_char), intent(in) :: options(*)
+         type(c_ptr), intent(out) :: trainer
+      end function
+      integer(c_int) function c_trainer_load(path, options, trainer) bind(c, name="madnis_trainer_load")
+         import
+         character(kind=c_char), intent(in) :: path(*), options(*)
+         type(c_ptr), intent(out) :: trainer
+      end function
+      subroutine c_trainer_free(trainer) bind(c, name="madnis_trainer_free")
+         import
+         type(c_ptr), value :: trainer
+      end subroutine
+      integer(c_int) function c_trainer_dims(trainer) bind(c, name="madnis_trainer_dims")
+         import
+         type(c_ptr), value :: trainer
+      end function
+      integer(c_int) function c_trainer_channels(trainer) bind(c, name="madnis_trainer_channels")
+         import
+         type(c_ptr), value :: trainer
+      end function
+      integer(c_int) function c_trainer_weight_dims(trainer) bind(c, name="madnis_trainer_weight_dims")
+         import
+         type(c_ptr), value :: trainer
+      end function
+      subroutine c_trainer_set_learning_rate(trainer, rate) bind(c, name="madnis_trainer_set_learning_rate")
+         import
+         type(c_ptr), value :: trainer
+         real(c_double), value :: rate
+      end subroutine
+      integer(c_int) function c_trainer_sample(trainer, n, x, channel) bind(c, name="madnis_trainer_sample")
+         import
+         type(c_ptr), value :: trainer
+         integer(c_int64_t), value :: n
+         real(c_double), intent(out) :: x(*)
+         integer(c_int64_t), intent(out) :: channel(*)
+      end function
+      integer(c_int) function c_trainer_train(trainer, n, f, y, prior, loss) bind(c, name="madnis_trainer_train")
+         import
+         type(c_ptr), value :: trainer, y, prior
+         integer(c_int64_t), value :: n
+         real(c_double), intent(in) :: f(*)
+         real(c_double), intent(out) :: loss
+      end function
+      integer(c_int) function c_trainer_replay(trainer, n, loss) bind(c, name="madnis_trainer_replay")
+         import
+         type(c_ptr), value :: trainer
+         integer(c_int64_t), value :: n
+         real(c_double), intent(out) :: loss
+      end function
+      integer(c_int) function c_trainer_integral(trainer, integral, error) bind(c, name="madnis_trainer_integral")
+         import
+         type(c_ptr), value :: trainer
+         real(c_double), intent(out) :: integral, error
+      end function
+      integer(c_int) function c_trainer_sampler(trainer, sampler) bind(c, name="madnis_trainer_sampler")
+         import
+         type(c_ptr), value :: trainer
+         type(c_ptr), intent(out) :: sampler
+      end function
+      integer(c_int) function c_trainer_save(trainer, path) bind(c, name="madnis_trainer_save")
+         import
+         type(c_ptr), value :: trainer
+         character(kind=c_char), intent(in) :: path(*)
       end function
    end interface
 
@@ -384,6 +471,185 @@ contains
       prior_pointer = c_null_ptr
       if (present(prior)) prior_pointer = c_loc(prior)
       if (c_weights_f32(self%handle, size(y, 2, c_int64_t), y, prior_pointer, alpha) /= 0) then
+         call finish(.true., library_message(), ierr)
+      else
+         call finish(.false., "", ierr)
+      end if
+   end subroutine
+
+   subroutine trainer_create(self, dims, channels, options, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      integer, intent(in) :: dims
+      integer, intent(in), optional :: channels
+      character(len=*), intent(in), optional :: options
+      integer, intent(out), optional :: ierr
+      integer(c_int) :: n_channels, error
+      character(len=:), allocatable :: text
+      n_channels = 1
+      text = ""
+      if (present(channels)) n_channels = int(channels, c_int)
+      if (present(options)) text = trim(options)
+      call self%free()
+      error = c_trainer_create(int(dims, c_int), n_channels, text // c_null_char, self%handle)
+      call self%start(error, ierr)
+   end subroutine
+
+   subroutine trainer_load(self, path, options, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      character(len=*), intent(in) :: path
+      character(len=*), intent(in), optional :: options
+      integer, intent(out), optional :: ierr
+      integer(c_int) :: error
+      character(len=:), allocatable :: text
+      text = ""
+      if (present(options)) text = trim(options)
+      call self%free()
+      error = c_trainer_load(trim(path) // c_null_char, text // c_null_char, self%handle)
+      call self%start(error, ierr)
+   end subroutine
+
+   subroutine trainer_start(self, error, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      integer(c_int), intent(in) :: error
+      integer, intent(out), optional :: ierr
+      if (error /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      self%dims = int(c_trainer_dims(self%handle))
+      self%channels = int(c_trainer_channels(self%handle))
+      self%weight_dims = int(c_trainer_weight_dims(self%handle))
+      call finish(.false., "", ierr)
+   end subroutine
+
+   subroutine trainer_free(self)
+      class(madnis_trainer), intent(inout) :: self
+      if (c_associated(self%handle)) call c_trainer_free(self%handle)
+      self%handle = c_null_ptr
+   end subroutine
+
+   subroutine trainer_set_learning_rate(self, learning_rate)
+      class(madnis_trainer), intent(inout) :: self
+      real(c_double), intent(in) :: learning_rate
+      if (c_associated(self%handle)) call c_trainer_set_learning_rate(self%handle, learning_rate)
+   end subroutine
+
+   ! samples size(x, 2) points for the next training step
+   subroutine trainer_sample(self, x, channel, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      real(c_double), intent(out), contiguous :: x(:, :)
+      integer, intent(out), optional :: channel(:)
+      integer, intent(out), optional :: ierr
+      integer(c_int64_t), allocatable :: c_channel(:)
+      logical :: valid
+      valid = c_associated(self%handle) .and. size(x, 1) == self%dims
+      if (present(channel)) then
+         valid = valid .and. size(channel) == size(x, 2)
+      else
+         valid = valid .and. self%channels == 1
+      end if
+      if (.not. valid) then
+         call finish(.true., "sample: there is no flow or the sizes of the arrays are wrong", ierr)
+         return
+      end if
+      allocate (c_channel(size(x, 2)))
+      if (c_trainer_sample(self%handle, size(x, 2, c_int64_t), x, c_channel) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      if (present(channel)) channel = int(c_channel) + 1
+      call finish(.false., "", ierr)
+   end subroutine
+
+   ! one training step for the values f of the function at these points
+   subroutine trainer_train(self, f, y, prior, loss, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      real(c_double), intent(in), contiguous :: f(:)
+      real(c_double), intent(in), optional, contiguous, target :: y(:, :), prior(:, :)
+      real(c_double), intent(out), optional :: loss
+      integer, intent(out), optional :: ierr
+      type(c_ptr) :: y_pointer, prior_pointer
+      real(c_double) :: c_loss
+      logical :: valid
+      valid = c_associated(self%handle)
+      if (present(y)) valid = valid .and. size(y, 1) == self%weight_dims .and. size(y, 2) == size(f)
+      if (present(prior)) valid = valid .and. size(prior, 1) == self%channels .and. size(prior, 2) == size(f)
+      if (.not. valid) then
+         call finish(.true., "train: there is no flow or the sizes of the arrays are wrong", ierr)
+         return
+      end if
+      y_pointer = c_null_ptr
+      prior_pointer = c_null_ptr
+      if (present(y)) y_pointer = c_loc(y)
+      if (present(prior)) prior_pointer = c_loc(prior)
+      if (c_trainer_train(self%handle, size(f, kind=c_int64_t), f, y_pointer, prior_pointer, c_loss) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      if (present(loss)) loss = c_loss
+      call finish(.false., "", ierr)
+   end subroutine
+
+   ! one training step with n stored points
+   subroutine trainer_replay(self, n, loss, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      integer, intent(in) :: n
+      real(c_double), intent(out), optional :: loss
+      integer, intent(out), optional :: ierr
+      real(c_double) :: c_loss
+      if (.not. c_associated(self%handle)) then
+         call finish(.true., "replay: there is no flow", ierr)
+         return
+      end if
+      if (c_trainer_replay(self%handle, int(n, c_int64_t), c_loss) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      if (present(loss)) loss = c_loss
+      call finish(.false., "", ierr)
+   end subroutine
+
+   subroutine trainer_integral(self, integral, error, ierr)
+      class(madnis_trainer), intent(in) :: self
+      real(c_double), intent(out) :: integral, error
+      integer, intent(out), optional :: ierr
+      if (.not. c_associated(self%handle)) then
+         call finish(.true., "integral: there is no flow", ierr)
+      else if (c_trainer_integral(self%handle, integral, error) /= 0) then
+         call finish(.true., library_message(), ierr)
+      else
+         call finish(.false., "", ierr)
+      end if
+   end subroutine
+
+   ! sampler with the current flow, which does not change if the training continues
+   subroutine trainer_get_sampler(self, sampler, threads, ierr)
+      class(madnis_trainer), intent(in) :: self
+      type(madnis_sampler), intent(inout) :: sampler
+      integer, intent(in), optional :: threads
+      integer, intent(out), optional :: ierr
+      call sampler%free()
+      if (.not. c_associated(self%handle)) then
+         call finish(.true., "get_sampler: there is no flow", ierr)
+      else if (c_trainer_sampler(self%handle, sampler%handle) /= 0) then
+         call finish(.true., library_message(), ierr)
+      else
+         sampler%dims = self%dims
+         sampler%condition_dims = 0
+         sampler%channels = self%channels
+         sampler%weight_dims = self%weight_dims
+         if (present(threads)) call sampler%set_threads(threads)
+         call finish(.false., "", ierr)
+      end if
+   end subroutine
+
+   subroutine trainer_save(self, path, ierr)
+      class(madnis_trainer), intent(in) :: self
+      character(len=*), intent(in) :: path
+      integer, intent(out), optional :: ierr
+      if (.not. c_associated(self%handle)) then
+         call finish(.true., "save: there is no flow", ierr)
+      else if (c_trainer_save(self%handle, trim(path) // c_null_char) /= 0) then
          call finish(.true., library_message(), ierr)
       else
          call finish(.false., "", ierr)

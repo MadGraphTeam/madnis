@@ -1,4 +1,4 @@
-# Library to sample from trained MadNIS flows in C, C++ and Fortran. It needs neither python nor torch.
+# Library to train MadNIS flows and to sample from them in C, C++ and Fortran. It needs neither python nor torch.
 #   cmake -S interfaces -B build && cmake --build build && cmake --install build --prefix FOLDER
 # In another CMake project, use add_subdirectory or FetchContent, and link to madnis::madnis for C and
 # C++, or madnis::fortran.
@@ -47,10 +47,12 @@ endif()
 
 option(MADNIS_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 if(MADNIS_EXAMPLES)
-    add_executable(example_cpp examples/example.cpp)
-    target_link_libraries(example_cpp PRIVATE madnis)
-    if(CMAKE_Fortran_COMPILER)
-        add_executable(example_fortran examples/example.f90)
-        target_link_libraries(example_fortran PRIVATE madnis_fortran)
-    endif()
+    foreach(name train example)
+        add_executable(${name}_cpp examples/${name}.cpp)
+        target_link_libraries(${name}_cpp PRIVATE madnis)
+        if(CMAKE_Fortran_COMPILER)
+            add_executable(${name}_fortran examples/${name}.f90)
+            target_link_libraries(${name}_fortran PRIVATE madnis_fortran)
+        endif()
+    endforeach()
 endif()

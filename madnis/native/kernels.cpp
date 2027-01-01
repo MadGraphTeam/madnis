@@ -14,10 +14,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <thread>
 #include <vector>
@@ -357,17 +359,104 @@ struct MadnisFlow {
 
 namespace {
 
-template <class T, class Spline> struct Evaluation {
+// Operations of one layer of a fully connected network for the samples of a chunk
+template <class T> struct Layers {
     using V = typename Simd<T>::V;
     using M = Matrix<T>;
     static constexpr int W = M::W, STRIDE = M::STRIDE;
+
+    void* gemm;       // BLAS function or null, and the minimal number of multiplications to use it
+    int64_t gemm_min;
+    T slope_;         // of the activation function for negative numbers
+
+    // Large matrix products are left to BLAS. For BLAS, the work arrays are matrices (sample, feature)
+    bool use_gemm(int n_out, int n_in, int m) const {
+        return gemm && std::min(n_out, n_in) >= 8 && int64_t(n_out) * n_in * m >= gemm_min;
+    }
+    // y = w x + b for the weights w(n_out, n_in) and m samples, or y = w^T x for w(n_in, n_out) and
+    // transposed = true. Also writes to the elements of y that fill up the last vector
+    void multiply(int n_out, int n_in, int m, const T* w, bool transposed, const T* b, const T* x, T* y) const {
+        const int stride = STRIDE;
+        if (m <= W / 4) {
+            M::multiply_few(n_out, n_in, m, w, b, x, stride, y, stride);
+            return;
+        }
+        if (!use_gemm(n_out, n_in, m)) {
+            M::multiply(
+                n_out, n_in, (m + W - 1) / W, w, transposed ? 1 : n_in, transposed ? n_out : 1, b, x, stride, y, stride
+            );
+            return;
+        }
+        if (b)
+            for (int o = 0; o < n_out; ++o) std::fill_n(y + std::ptrdiff_t(o) * stride, m, b[o]);
+        const T one = 1, beta = b ? 1 : 0;
+        const int* ldw = transposed ? &n_out : &n_in;
+        reinterpret_cast<Gemm<T>>(gemm)(
+            "N", transposed ? "T" : "N", &m, &n_out, &n_in, &one, x, &stride, w, ldw, &beta, y, &stride
+        );
+    }
+    // g += y x^T
+    void outer(int n_out, int n_in, int m, const T* y, const T* x, T* g, T* buffer) const {
+        const int stride = STRIDE;
+        const T one = 1;
+        if (use_gemm(n_out, n_in, m))
+            reinterpret_cast<Gemm<T>>(gemm)(
+                "T", "N", &n_in, &n_out, &m, &one, x, &stride, y, &stride, &one, g, &n_in
+            );
+        else
+            M::outer(n_out, n_in, m, y, x, g, buffer);
+    }
+
+    INLINE void activate(int n, int vectors, T* h) const {
+        const T slope = slope_; // otherwise, it is loaded again after every write to memory
+        for (int i = 0; i < n; ++i)
+            for (int v = 0; v < vectors; ++v) {
+                T* p = h + std::ptrdiff_t(i) * STRIDE + v * W;
+                const V x = M::load(p);
+                M::store(p, select(x > 0, x, V(x * slope)));
+            }
+    }
+
+    // adds to the gradients gw, gb of a layer with the input x, for the gradient g of its output
+    void backward_parameters(
+        int n_out, int n_in, int m, int vectors, const T* g, const T* x, T* gw, T* gb, T* buffer
+    ) const {
+        for (int o = 0; o < n_out; ++o) {
+            V sum = {};
+            for (int v = 0; v < vectors; ++v) sum += M::load(g + std::ptrdiff_t(o) * STRIDE + v * W);
+            gb[o] += M::sum(sum);
+        }
+        outer(n_out, n_in, m, g, x, gw, buffer);
+    }
+    // gradient of the input x of a layer. If x is the output of another layer, also goes through its
+    // activation function
+    void backward_input(
+        int n_out, int n_in, int vectors, const T* w, const T* g, const T* x, bool activated, T* gx
+    ) const {
+        multiply(n_in, n_out, vectors * W, w, true, nullptr, g, gx);
+        if (!activated) return;
+        const T slope = slope_;
+        for (int i = 0; i < n_in; ++i)
+            for (int v = 0; v < vectors; ++v) {
+                T* p = gx + std::ptrdiff_t(i) * STRIDE + v * W;
+                const V value = M::load(x + std::ptrdiff_t(i) * STRIDE + v * W), y = M::load(p);
+                M::store(p, select(value > 0, y, V(y * slope)));
+            }
+    }
+};
+
+template <class T, class Spline> struct Evaluation : Layers<T> {
+    using typename Layers<T>::V;
+    using typename Layers<T>::M;
+    using Layers<T>::W;
+    using Layers<T>::STRIDE;
 
     const MadnisFlow& flow;
     const int n_params;
     const madnis::Bounds<T> bounds;
 
     explicit Evaluation(const MadnisFlow& f)
-        : flow(f), n_params(Spline::params(f.bins)),
+        : Layers<T>{f.gemm, f.gemm_min, T(f.slope)}, flow(f), n_params(Spline::params(f.bins)),
           bounds{T(f.low), T(f.high), T(f.min_width), T(f.min_height), T(f.min_derivative)} {}
 
     struct Rows {
@@ -395,44 +484,6 @@ template <class T, class Spline> struct Evaluation {
     const int32_t* units(int k) const { return flow.units + k * (flow.layers + 1); }
     const int64_t* indices(int k) const { return flow.indices + k * flow.dims; }
     int step(int i) const { return flow.inverse ? flow.blocks - 1 - i : i; }
-
-    // Large matrix products are left to BLAS. For BLAS, the work arrays are matrices (sample, feature)
-    bool use_gemm(int n_out, int n_in, int m) const {
-        return flow.gemm && std::min(n_out, n_in) >= 8 && int64_t(n_out) * n_in * m >= flow.gemm_min;
-    }
-    // y = w x + b for the weights w(n_out, n_in) and m samples, or y = w^T x for w(n_in, n_out) and
-    // transposed = true. Also writes to the elements of y that fill up the last vector
-    void multiply(int n_out, int n_in, int m, const T* w, bool transposed, const T* b, const T* x, T* y) const {
-        const int stride = STRIDE;
-        if (m <= W / 4) {
-            M::multiply_few(n_out, n_in, m, w, b, x, stride, y, stride);
-            return;
-        }
-        if (!use_gemm(n_out, n_in, m)) {
-            M::multiply(
-                n_out, n_in, (m + W - 1) / W, w, transposed ? 1 : n_in, transposed ? n_out : 1, b, x, stride, y, stride
-            );
-            return;
-        }
-        if (b)
-            for (int o = 0; o < n_out; ++o) std::fill_n(y + std::ptrdiff_t(o) * stride, m, b[o]);
-        const T one = 1, beta = b ? 1 : 0;
-        const int* ldw = transposed ? &n_out : &n_in;
-        reinterpret_cast<Gemm<T>>(flow.gemm)(
-            "N", transposed ? "T" : "N", &m, &n_out, &n_in, &one, x, &stride, w, ldw, &beta, y, &stride
-        );
-    }
-    // g += y x^T
-    void outer(int n_out, int n_in, int m, const T* y, const T* x, T* g, T* buffer) const {
-        const int stride = STRIDE;
-        const T one = 1;
-        if (use_gemm(n_out, n_in, m))
-            reinterpret_cast<Gemm<T>>(flow.gemm)(
-                "T", "N", &n_in, &n_out, &m, &one, x, &stride, y, &stride, &one, g, &n_in
-            );
-        else
-            M::outer(n_out, n_in, m, y, x, g, buffer);
-    }
 
     // the memory of the blocks is shared if there is no backward pass
     Buffers buffers(bool backward) const {
@@ -559,16 +610,6 @@ template <class T, class Spline> struct Evaluation {
         }
     }
 
-    INLINE void activate(int n, int vectors, T* h) const {
-        const T slope = T(flow.slope);
-        for (int i = 0; i < n; ++i)
-            for (int v = 0; v < vectors; ++v) {
-                T* p = h + std::ptrdiff_t(i) * STRIDE + v * W;
-                const V x = M::load(p);
-                M::store(p, select(x > 0, x, V(x * slope)));
-            }
-    }
-
     // evaluates m samples with the channels in b.segments. They are less than a full vector only if there
     // is no backward pass afterwards
     void forward(int m, Buffers& b) const {
@@ -592,9 +633,9 @@ template <class T, class Spline> struct Evaluation {
                 for (const Segment& s : b.segments) {
                     const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + s.channel * n[l + 1] * n[l];
                     const T* bias = static_cast<const T*>(flow.biases[k * flow.layers + l]) + s.channel * n[l + 1];
-                    multiply(n[l + 1], n[l], s.end - s.begin, w, false, bias, block.h[l] + s.begin, block.h[l + 1] + s.begin);
+                    this->multiply(n[l + 1], n[l], s.end - s.begin, w, false, bias, block.h[l] + s.begin, block.h[l + 1] + s.begin);
                 }
-                if (l < flow.layers - 1) activate(n[l + 1], vectors, block.h[l + 1]);
+                if (l < flow.layers - 1) this->activate(n[l + 1], vectors, block.h[l + 1]);
             }
             if (m < W) spline_few(n_trafo, indices(k), m, block.h[flow.layers], block, b);
             else spline_forward(n_trafo, indices(k), vectors, block.h[flow.layers], block, b);
@@ -603,7 +644,6 @@ template <class T, class Spline> struct Evaluation {
 
     // adds to the gradients of the weights, gw and gb contain pointers for the current channel
     void backward(int64_t channel, int m, int vectors, T* const* gw, T* const* gb, bool need_input, Buffers& b) const {
-        const T slope = T(flow.slope);
         for (int i = flow.blocks - 1; i >= 0; --i) {
             const int k = step(i), n_trafo = flow.trafo_dims[k], n_cond = flow.dims - n_trafo;
             Block& block = b.blocks[k];
@@ -611,24 +651,12 @@ template <class T, class Spline> struct Evaluation {
             T *g = b.g0, *next = b.g1;
             spline_backward(n_trafo, indices(k), vectors, block.h[flow.layers], g, block, b);
             for (int l = flow.layers - 1; l >= 0; --l) {
-                T* grad = gb[k * flow.layers + l];
-                for (int o = 0; o < n[l + 1]; ++o) {
-                    V sum = {};
-                    for (int v = 0; v < vectors; ++v) sum += M::load(g + std::ptrdiff_t(o) * STRIDE + v * W);
-                    grad[o] += M::sum(sum);
-                }
-                outer(n[l + 1], n[l], m, g, block.h[l], gw[k * flow.layers + l], b.outer);
+                const int i_layer = k * flow.layers + l;
+                this->backward_parameters(n[l + 1], n[l], m, vectors, g, block.h[l], gw[i_layer], gb[i_layer], b.outer);
                 if (l == 0 && i == 0 && !need_input) return;
-                const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + channel * n[l + 1] * n[l];
-                multiply(n[l], n[l + 1], vectors * W, w, true, nullptr, g, next);
+                const T* w = static_cast<const T*>(flow.weights[i_layer]) + channel * n[l + 1] * n[l];
+                this->backward_input(n[l + 1], n[l], vectors, w, g, block.h[l], l > 0, next);
                 std::swap(g, next);
-                if (l > 0)
-                    for (int o = 0; o < n[l]; ++o)
-                        for (int v = 0; v < vectors; ++v) {
-                            T* p = g + std::ptrdiff_t(o) * STRIDE + v * W;
-                            const V x = M::load(block.h[l] + std::ptrdiff_t(o) * STRIDE + v * W), y = M::load(p);
-                            M::store(p, select(x > 0, y, V(y * slope)));
-                        }
             }
             for (int j = 0; j < n_cond; ++j) add(vectors, g + std::ptrdiff_t(j) * STRIDE, b.gx + indices(k)[n_trafo + j] * STRIDE);
             const int first = std::max(n_cond, flow.dims == 1 ? 1 : 0);
@@ -862,3 +890,4 @@ MADNIS_EXPORT int madnis_supported() {
 }
 
 #include "sampler.h"
+#include "trainer.h"

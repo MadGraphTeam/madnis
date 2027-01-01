@@ -203,7 +203,7 @@ def check_example(*command):
 @pytest.fixture(scope="module")
 def trained_flow(tmp_path_factory):
     path = str(tmp_path_factory.mktemp("sampler") / "flow.madnis")
-    train = INTERFACES / "examples" / "train.py"
+    train = INTERFACES / "examples" / "train_torch.py"
     subprocess.run([sys.executable, str(train), path], check=True, capture_output=True)
     return path
 

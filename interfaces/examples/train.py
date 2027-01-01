@@ -1,17 +1,25 @@
-"""Trains a flow with three channels and saves it for the examples. usage: python train.py FILE"""
+"""
+Trains a flow with three channels without PyTorch, and saves it for the other example.
+usage: python train.py FILE
+"""
 
 import sys
 
-import torch
+import numpy as np
 
-from madnis.integrator import Integrand, Integrator
-
-
-def function(x, channel):
-    return torch.exp(-10 * (x - 0.4).square().sum(dim=1)) * (1 + x[:, 0])
+from madnis.trainer import Trainer
 
 
-torch.manual_seed(0)
-integrator = Integrator(Integrand(function, 4, channel_count=3))
-integrator.train(300)
-integrator.export(sys.argv[1])
+def function(x):
+    return np.exp(-10 * np.square(x - 0.4).sum(axis=1)) * (1 + x[:, 0])
+
+
+trainer = Trainer(dims=4, channels=3, learning_rate=1e-3, threads=2)
+for step in range(300):
+    x, channel = trainer.sample(1024)
+    loss = trainer.train(function(x))
+    if step % 50 == 0:
+        print(f"step {step}, loss {loss:.6f}")
+integral, error = trainer.integral()
+print(f"integral {integral:.8f} +- {error:.8f}")
+trainer.save(sys.argv[1])

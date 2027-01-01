@@ -1,5 +1,6 @@
-//! Samples from a trained MadNIS flow, without python. The file is written with `Integrator.export` or
-//! `Flow.export` in python.
+//! Trains MadNIS flows and samples from them, without python. The flow of a [`Sampler`] comes from a
+//! [`Trainer`], or from a file that was written by a trainer or with `Integrator.export` or `Flow.export`
+//! in python.
 //!
 //! Arrays are stored sample by sample, i.e. `x[i * dims + j]` is component `j` of sample `i`. All
 //! functions compute the results in the precision of their arguments, which is `f32` or `f64`.
@@ -25,6 +26,31 @@ extern "C" {
     fn madnis_weight_dims(sampler: *const Raw) -> c_int;
     fn madnis_channel_probs(sampler: *const Raw, probs: *mut f64);
     fn madnis_select_channels(sampler: *const Raw, n: i64, r: *const f64, channel: *mut i64) -> c_int;
+
+    fn madnis_trainer_create(
+        dims: c_int, channels: c_int, options: *const c_char, trainer: *mut *mut RawTrainer,
+    ) -> c_int;
+    fn madnis_trainer_load(
+        path: *const c_char, options: *const c_char, trainer: *mut *mut RawTrainer,
+    ) -> c_int;
+    fn madnis_trainer_free(trainer: *mut RawTrainer);
+    fn madnis_trainer_dims(trainer: *const RawTrainer) -> c_int;
+    fn madnis_trainer_channels(trainer: *const RawTrainer) -> c_int;
+    fn madnis_trainer_weight_dims(trainer: *const RawTrainer) -> c_int;
+    fn madnis_trainer_set_learning_rate(trainer: *mut RawTrainer, learning_rate: f64);
+    fn madnis_trainer_sample(trainer: *mut RawTrainer, n: i64, x: *mut f64, channel: *mut i64) -> c_int;
+    fn madnis_trainer_train(
+        trainer: *mut RawTrainer, n: i64, f: *const f64, y: *const f64, prior: *const f64, loss: *mut f64,
+    ) -> c_int;
+    fn madnis_trainer_replay(trainer: *mut RawTrainer, n: i64, loss: *mut f64) -> c_int;
+    fn madnis_trainer_integral(trainer: *const RawTrainer, integral: *mut f64, error: *mut f64) -> c_int;
+    fn madnis_trainer_sampler(trainer: *const RawTrainer, sampler: *mut *mut Raw) -> c_int;
+    fn madnis_trainer_save(trainer: *const RawTrainer, path: *const c_char) -> c_int;
+}
+
+#[repr(C)]
+struct RawTrainer {
+    _private: [u8; 0],
 }
 
 /// Description of what went wrong
@@ -52,6 +78,18 @@ fn check_size(name: &str, size: usize, expected: usize) -> Result<(), Error> {
         return Ok(());
     }
     Err(Error(format!("Expected {expected} elements in {name}, but got {size}")))
+}
+
+fn c_string(text: &str) -> Result<CString, Error> {
+    CString::new(text).map_err(|_| Error("The text contains a zero byte".into()))
+}
+
+fn c_path(path: &Path) -> Result<CString, Error> {
+    c_string(path.to_str().ok_or_else(|| Error("The path is not valid".into()))?)
+}
+
+fn not_null<T>(raw: *mut T) -> Result<NonNull<T>, Error> {
+    NonNull::new(raw).ok_or_else(|| Error("Could not create the flow".into()))
 }
 
 mod private {
@@ -121,11 +159,10 @@ impl Drop for Sampler {
 impl Sampler {
     /// Loads a flow from a file
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref().to_str().and_then(|path| CString::new(path).ok());
-        let path = path.ok_or_else(|| Error("The path is not valid".into()))?;
+        let path = c_path(path.as_ref())?;
         let mut raw = null_mut();
         check(unsafe { madnis_load(path.as_ptr(), &mut raw) })?;
-        NonNull::new(raw).map(|raw| Self { raw }).ok_or_else(|| Error("Could not load the flow".into()))
+        Ok(Self { raw: not_null(raw)? })
     }
 
     /// Sets the number of threads used by every call, which is 1 by default
@@ -220,5 +257,114 @@ impl Sampler {
         }
         let prior = prior.map_or(null(), |v| v.as_ptr());
         check(unsafe { T::WEIGHTS(self.raw.as_ptr(), n as i64, y.as_ptr(), prior, alpha.as_mut_ptr()) })
+    }
+}
+
+/// Training of a flow. In every step, the program samples points, evaluates its function, and gives the
+/// values to `train`.
+pub struct Trainer {
+    raw: NonNull<RawTrainer>,
+}
+
+// a trainer can be moved to another thread, but not be used by several ones at the same time
+unsafe impl Send for Trainer {}
+
+impl Drop for Trainer {
+    fn drop(&mut self) {
+        unsafe { madnis_trainer_free(self.raw.as_ptr()) }
+    }
+}
+
+impl Trainer {
+    /// Creates a new flow. The options are a list like `"units=64 learning_rate=3e-4"`, see
+    /// `madnis/native/madnis.h`
+    pub fn new(dims: usize, channels: usize, options: &str) -> Result<Self, Error> {
+        let options = c_string(options)?;
+        let size = |value| c_int::try_from(value).map_err(|_| Error(format!("{value} is too large")));
+        let mut raw = null_mut();
+        check(unsafe { madnis_trainer_create(size(dims)?, size(channels)?, options.as_ptr(), &mut raw) })?;
+        Ok(Self { raw: not_null(raw)? })
+    }
+
+    /// Continues the training of a flow from a file
+    pub fn load(path: impl AsRef<Path>, options: &str) -> Result<Self, Error> {
+        let (path, options) = (c_path(path.as_ref())?, c_string(options)?);
+        let mut raw = null_mut();
+        check(unsafe { madnis_trainer_load(path.as_ptr(), options.as_ptr(), &mut raw) })?;
+        Ok(Self { raw: not_null(raw)? })
+    }
+
+    /// Dimension of the points
+    pub fn dims(&self) -> usize {
+        unsafe { madnis_trainer_dims(self.raw.as_ptr()) as usize }
+    }
+
+    /// Number of channels
+    pub fn channels(&self) -> usize {
+        unsafe { madnis_trainer_channels(self.raw.as_ptr()) as usize }
+    }
+
+    /// Input dimension of the channel weight network, or 0
+    pub fn weight_dims(&self) -> usize {
+        unsafe { madnis_trainer_weight_dims(self.raw.as_ptr()) as usize }
+    }
+
+    pub fn set_learning_rate(&mut self, learning_rate: f64) {
+        unsafe { madnis_trainer_set_learning_rate(self.raw.as_ptr(), learning_rate) }
+    }
+
+    /// Samples `n` points for the next training step, with the same number of points in every channel.
+    /// Returns the points with `n * dims` elements, and their channels
+    pub fn sample(&mut self, n: usize) -> Result<(Vec<f64>, Vec<i64>), Error> {
+        let (mut x, mut channel) = (vec![0.0; n * self.dims()], vec![0; n]);
+        check(unsafe {
+            madnis_trainer_sample(self.raw.as_ptr(), n as i64, x.as_mut_ptr(), channel.as_mut_ptr())
+        })?;
+        Ok((x, channel))
+    }
+
+    /// Does one training step for the values `f` of the function at these points, and returns the loss. `y`
+    /// is the input of the channel weight network with `n * weight_dims` elements, or `None` if it is `x`.
+    /// `prior` contains `n * channels` prior channel weights.
+    pub fn train(&mut self, f: &[f64], y: Option<&[f64]>, prior: Option<&[f64]>) -> Result<f64, Error> {
+        let n = f.len();
+        if let Some(y) = y {
+            check_size("y", y.len(), n * self.weight_dims())?;
+        }
+        if let Some(prior) = prior {
+            check_size("prior", prior.len(), n * self.channels())?;
+        }
+        let (y, prior) = (y.map_or(null(), |v| v.as_ptr()), prior.map_or(null(), |v| v.as_ptr()));
+        let mut loss = 0.0;
+        check(unsafe { madnis_trainer_train(self.raw.as_ptr(), n as i64, f.as_ptr(), y, prior, &mut loss) })?;
+        Ok(loss)
+    }
+
+    /// Does one training step with `n` stored points of former steps, and returns the loss. This needs the
+    /// option `buffer`
+    pub fn replay(&mut self, n: usize) -> Result<f64, Error> {
+        let mut loss = 0.0;
+        check(unsafe { madnis_trainer_replay(self.raw.as_ptr(), n as i64, &mut loss) })?;
+        Ok(loss)
+    }
+
+    /// Integral and its error from the last training steps
+    pub fn integral(&self) -> Result<(f64, f64), Error> {
+        let (mut integral, mut error) = (0.0, 0.0);
+        check(unsafe { madnis_trainer_integral(self.raw.as_ptr(), &mut integral, &mut error) })?;
+        Ok((integral, error))
+    }
+
+    /// Sampler with the current flow, which does not change if the training continues
+    pub fn sampler(&self) -> Result<Sampler, Error> {
+        let mut raw = null_mut();
+        check(unsafe { madnis_trainer_sampler(self.raw.as_ptr(), &mut raw) })?;
+        Ok(Sampler { raw: not_null(raw)? })
+    }
+
+    /// Saves the current flow in a file
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = c_path(path.as_ref())?;
+        check(unsafe { madnis_trainer_save(self.raw.as_ptr(), path.as_ptr()) })
     }
 }

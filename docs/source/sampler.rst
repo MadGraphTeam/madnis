@@ -1,8 +1,8 @@
 Sampling without Python
 =======================
 
-PyTorch is only needed for the training. A trained flow can be saved in a file to sample from it in C, C++,
-Fortran, Rust, or in Python with numpy only:
+A trained flow can be saved in a file to sample from it in C, C++, Fortran, Rust, or in Python with numpy only,
+without PyTorch. The training is also possible in these languages, see :doc:`trainer`.
 
 .. code-block:: python
 
