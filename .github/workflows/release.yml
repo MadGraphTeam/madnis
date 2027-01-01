@@ -6,6 +6,12 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+  pull_request:  # nothing is published, only checks that the wheels can be built
+    paths:
+    - .github/workflows/release.yml
+    - madnis/native/**
+    - pyproject.toml
+    - setup.py
 
 jobs:
   build:
@@ -39,8 +45,9 @@ jobs:
     name: Build wheels with C++ kernels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
 
     steps:
     - uses: actions/checkout@v4
@@ -52,10 +59,11 @@ jobs:
         CIBW_SKIP: "*-musllinux_*"
         CIBW_ARCHS: "native"
         CIBW_TEST_REQUIRES: pytest
-        # without the kernels, the tests would be skipped
+        # Without the kernels, the tests would be skipped. The import mode is needed to test the
+        # wheel and not the source code in the project folder.
         CIBW_TEST_COMMAND: >
           python -c "from madnis.native import cpu_library; assert cpu_library()" &&
-          pytest {project}/tests/test_native.py
+          pytest --import-mode=importlib {project}/tests/test_native.py
     - name: Store the distribution packages
       uses: actions/upload-artifact@v4
       with:
