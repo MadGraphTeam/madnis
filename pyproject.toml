@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 
+[tool.setuptools.packages.find]
+include = ["madnis*"]
+
 [tool.setuptools.package-data]
 "madnis.native" = ["*.h", "*.cu"]
 

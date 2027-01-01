@@ -1,6 +1,7 @@
 import dataclasses
 import itertools
 import math
+import os
 import signal
 import time
 import warnings
@@ -614,6 +615,38 @@ class Integrator(nn.Module):
             self.to(device)
         if dtype is not None:
             self.to(dtype)
+
+    def export(self, path: str | os.PathLike):
+        """
+        Saves the trained flow, the probabilities of the channels for ``channel_weight_mode="variance"``
+        and the channel weight network in a file, to sample without PyTorch. The file can be used with
+        the ``Sampler`` class, or from C, C++, Fortran and Rust. See ``Flow.export`` for the supported
+        flows. The channel weight network must be an MLP with (leaky) ReLU activation.
+
+        Args:
+            path: name of the file
+        """
+        from ..export import export_sampler
+
+        if not self.multichannel:
+            export_sampler(path, self.flow)
+            return
+        channels = torch.arange(self.integrand.channel_count, device=self.dummy.device)
+        probs = self._get_channel_contributions(False, "variance")
+        probs = torch.where(self.active_channels_mask, probs, 0.0)
+        if self.group_channels:
+            # the channels of a group are selected with the same probability
+            groups = self.integrand.remap_channels(channels)
+            probs = (probs / self.channel_group_sizes)[groups]
+        remap = getattr(self.flow, "channel_remap_function", None)
+        export_sampler(
+            path,
+            self.flow,
+            probs,
+            channels if remap is None else remap(channels),
+            self.cwnet,
+            self._active_channels_mask_ungrouped(),
+        )
 
     def _active_channels_mask_ungrouped(self) -> torch.Tensor:
         """

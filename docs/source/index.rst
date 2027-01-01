@@ -48,6 +48,7 @@ If you use this code or parts of it, please cite:
    multi-channel
    integration-settings
    flows
+   sampler
 
 .. toctree::
    :maxdepth: 1

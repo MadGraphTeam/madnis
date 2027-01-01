@@ -40,6 +40,11 @@ cd madnis
 pip install --editable .
 ```
 
+## Sampling without Python
+
+Trained flows can be saved with `integrator.export("flow.madnis")`, to sample from them in C, C++, Fortran,
+Rust, or Python without PyTorch. See [interfaces](interfaces/README.md) and the documentation.
+
 ## Citation
 
 If you use this code or parts of it, please cite:

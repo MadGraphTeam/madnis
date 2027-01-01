@@ -1,4 +1,5 @@
 import math
+import os
 import warnings
 from collections.abc import Callable
 from typing import Literal, Protocol
@@ -459,6 +460,19 @@ class Flow(nn.Module, Distribution):
                     (dims_in - dims_cond) * SPLINE_PARAMS[spline](bins),
                 )
             )
+
+    def export(self, path: str | os.PathLike):
+        """
+        Saves the flow in a file to sample from it without PyTorch, with the ``Sampler`` class or from
+        C, C++, Fortran and Rust. The flow must have a uniform latent space, no mapping, and subnets
+        of the type MLP or StackedMLP with (leaky) ReLU activation.
+
+        Args:
+            path: name of the file
+        """
+        from ..export import export_sampler
+
+        export_sampler(path, self)
 
     def _apply_mappings(
         self, x: torch.Tensor, inverse: bool, channel: list[int] | int | None

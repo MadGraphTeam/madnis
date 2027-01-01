@@ -10,13 +10,13 @@ import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
+from ..sampler import cpu_library
+
 if TYPE_CHECKING:
     from ..nn.flow import Flow
 
 SPLINES = {"rqs": 0, "quadratic": 1, "affine": 2}
 DTYPES = {torch.float32: "float32", torch.float64: "float64"}
-# versions of the library for different instruction sets, starting with the fastest one
-VERSIONS = ("avx512", "avx2", "base")
 # minimal number of multiplications in a matrix product to use BLAS instead of the own kernel
 GEMM_MIN = 1 << 15
 
@@ -42,25 +42,6 @@ class FlowDescription(ctypes.Structure):
         ("gemm", c_void_p),
         ("gemm_min", c_int64),
     ]
-
-
-@cache
-def cpu_library(versions: tuple[str, ...] = VERSIONS) -> ctypes.CDLL | None:
-    """
-    Loads the library with the C++ kernels.
-
-    Args:
-        versions: instruction sets, in the order in which they are tried
-    Returns:
-        library for the first instruction set that is supported by the CPU, or None if the package
-        was installed without the kernels
-    """
-    for version in versions:
-        for path in Path(__file__).parent.glob(f"_kernels_{version}.*"):
-            library = ctypes.CDLL(str(path))
-            if library.madnis_supported():
-                return library
-    return None
 
 
 @cache

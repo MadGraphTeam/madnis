@@ -1,0 +1,11 @@
+[package]
+name = "madnis"
+version = "2.0.0"
+edition = "2021"
+description = "Sample from trained MadNIS flows"
+license = "MIT"
+repository = "https://github.com/MadGraphTeam/madnis"
+links = "madnis"
+
+[build-dependencies]
+cc = "1"

@@ -1,10 +1,12 @@
 // CPU kernels for the MadNIS flow.
 //
-// The samples of a channel are split up into chunks. Every chunk goes through all coupling blocks,
-// i.e. the subnets and the splines, before the next one is evaluated, so that all intermediate
-// results stay in the cache. Inside a chunk, the memory layout is (feature, sample) and all
-// operations are vectorized over the samples. The backward pass evaluates the chunk again, so that
-// nothing has to be stored between the forward and the backward pass.
+// The samples are sorted by channel and split up into chunks. Every chunk goes through all coupling
+// blocks, i.e. the subnets and the splines, before the next one is evaluated, so that all
+// intermediate results stay in the cache. Inside a chunk, the memory layout is (feature, sample) and
+// the operations are vectorized over the samples. Only the matrix products depend on the channel, so
+// everything else is evaluated for all channels of a chunk together. The backward pass uses chunks
+// with one channel and evaluates them again, so that nothing has to be stored between the forward and
+// the backward pass.
 //
 // The library does not depend on python or torch. It is compiled for several instruction sets, and
 // python loads the best one.
@@ -56,6 +58,20 @@ using Id = Simd<double>::I;
 INLINE Vf select(If m, Vf a, Vf b) { return m ? a : b; }
 INLINE Vd select(Id m, Vd a, Vd b) { return m ? a : b; }
 template <class V> INLINE V vabs(V x) { return select(x < 0, V(-x), x); }
+
+// sum of all elements, adds the two halves of the vector until two elements are left
+template <class T, class V> INLINE T vsum(V x) {
+    constexpr std::size_t half = sizeof(V) / 2;
+    if constexpr (half == sizeof(T)) {
+        return x[0] + x[1];
+    } else {
+        typedef T Half __attribute__((vector_size(half)));
+        Half a, b;
+        std::memcpy(&a, &x, half);
+        std::memcpy(&b, reinterpret_cast<const char*>(&x) + half, half);
+        return vsum<T>(Half(a + b));
+    }
+}
 
 template <class T, class V> INLINE V vsqrt_impl(V x) {
     alignas(MADNIS_BYTES) T a[sizeof(V) / sizeof(T)];
@@ -260,15 +276,42 @@ template <class T> struct Matrix {
         if (vectors - v == 1) multiply_rows<1>(n_out, n_in, w, rs, cs, b, x + v * W, xs, y + v * W, ys);
     }
 
-    static INLINE T sum(V v) {
-        alignas(MADNIS_BYTES) T a[W];
-        store(a, v);
-#pragma GCC unroll 4
-        for (int h = W / 2; h > 0; h /= 2)
-#pragma GCC unroll 8
-            for (int i = 0; i < h; ++i) a[i] += a[i + h];
-        return a[0];
+    // the same for a few samples m, vectorized over the input features
+    static void multiply_few(
+        int n_out, int n_in, int m, const T* w, const T* b, const T* x, std::ptrdiff_t xs, T* y, std::ptrdiff_t ys
+    ) {
+        constexpr int MAX = 128;
+        const int full = n_in / W * W;
+        for (int s = 0; s < m; ++s) {
+            for (int o = 0; o < n_out; ++o) y[o * ys + s] = b[o];
+            // all features fit into the array for the usual subnets
+            for (int i0 = 0; i0 < n_in; i0 += MAX) {
+                const int i1 = std::min(i0 + MAX, n_in), end = std::min(i1, full);
+                alignas(MADNIS_BYTES) T xi[MAX];
+                for (int i = i0; i < i1; ++i) xi[i - i0] = x[i * xs + s];
+                int o = 0;
+                for (; o + 4 <= n_out; o += 4) multiply_row<4>(w + std::ptrdiff_t(o) * n_in, n_in, i0, i1, end, xi, y + o * ys + s, ys);
+                for (; o < n_out; ++o) multiply_row<1>(w + std::ptrdiff_t(o) * n_in, n_in, i0, i1, end, xi, y + o * ys + s, ys);
+            }
+        }
     }
+    template <int R>
+    static INLINE void multiply_row(const T* w, int n_in, int i0, int i1, int end, const T* x, T* y, std::ptrdiff_t ys) {
+        V sums[R] = {};
+        for (int i = i0; i < end; i += W) {
+            const V xi = load(x + i - i0);
+#pragma GCC unroll 4
+            for (int r = 0; r < R; ++r) sums[r] += load(w + std::ptrdiff_t(r) * n_in + i) * xi;
+        }
+#pragma GCC unroll 4
+        for (int r = 0; r < R; ++r) {
+            T total = sum(sums[r]);
+            for (int i = std::max(end, i0); i < i1; ++i) total += w[std::ptrdiff_t(r) * n_in + i] * x[i - i0];
+            y[r * ys] += total;
+        }
+    }
+
+    static INLINE T sum(V v) { return vsum<T>(v); }
     // g(o, i) += sum_s y(o, s) x(i, s). With the transposed x, this is the same as multiply, and
     // vectorized over i instead of s, so that the elements of a vector do not have to be added
     static void outer(int n_out, int n_in, int m, const T* y, const T* x, T* g, T* buffer) {
@@ -338,9 +381,15 @@ template <class T, class Spline> struct Evaluation {
         std::vector<T*> h; // input of every layer and output of the subnet
         T *tape, *inside;
     };
+    // samples begin <= s < end of a chunk that belong to one channel
+    struct Segment {
+        int64_t channel;
+        int begin, end;
+    };
     struct Buffers {
         std::vector<Block> blocks;
-        T *x, *c, *logdet, *y, *gx, *gc, *gl, *g0, *g1, *outer;
+        std::vector<Segment> segments;
+        T *x, *c, *logdet, *y, *few, *gx, *gc, *gl, *g0, *g1, *outer;
     };
 
     const int32_t* units(int k) const { return flow.units + k * (flow.layers + 1); }
@@ -351,11 +400,18 @@ template <class T, class Spline> struct Evaluation {
     bool use_gemm(int n_out, int n_in, int m) const {
         return flow.gemm && std::min(n_out, n_in) >= 8 && int64_t(n_out) * n_in * m >= flow.gemm_min;
     }
-    // y = w x + b for the weights w(n_out, n_in), or y = w^T x for w(n_in, n_out) and transposed = true
-    void multiply(int n_out, int n_in, int vectors, const T* w, bool transposed, const T* b, const T* x, T* y) const {
-        const int m = vectors * W, stride = STRIDE;
+    // y = w x + b for the weights w(n_out, n_in) and m samples, or y = w^T x for w(n_in, n_out) and
+    // transposed = true. Also writes to the elements of y that fill up the last vector
+    void multiply(int n_out, int n_in, int m, const T* w, bool transposed, const T* b, const T* x, T* y) const {
+        const int stride = STRIDE;
+        if (m <= W / 4) {
+            M::multiply_few(n_out, n_in, m, w, b, x, stride, y, stride);
+            return;
+        }
         if (!use_gemm(n_out, n_in, m)) {
-            M::multiply(n_out, n_in, vectors, w, transposed ? 1 : n_in, transposed ? n_out : 1, b, x, stride, y, stride);
+            M::multiply(
+                n_out, n_in, (m + W - 1) / W, w, transposed ? 1 : n_in, transposed ? n_out : 1, b, x, stride, y, stride
+            );
             return;
         }
         if (b)
@@ -383,10 +439,10 @@ template <class T, class Spline> struct Evaluation {
         int max_units = 0;
         for (int i = 0; i < flow.blocks * (flow.layers + 1); ++i) max_units = std::max(max_units, flow.units[i]);
         const std::size_t block_rows = std::size_t(max_units) * (flow.layers + 1) + std::size_t(Spline::TAPE) * flow.dims + 1;
-        const std::size_t rows = block_rows * (backward ? flow.blocks : 1) + 3 * flow.dims + 2 * flow.dims_c + 2 + 2 * max_units;
+        const std::size_t rows = block_rows * (backward ? flow.blocks : 1) + 3 * flow.dims + 2 * flow.dims_c + 2 + 2 * max_units + n_params;
         // transposed input and result of Matrix::outer
         const std::size_t outer_size = backward ? std::size_t(max_units + W) * (CHUNK + MADNIS_ROWS) : 0;
-        const std::size_t arrays = std::size_t(flow.layers + 3) * flow.blocks + 10;
+        const std::size_t arrays = std::size_t(flow.layers + 3) * flow.blocks + 11;
         arena.reset((rows * STRIDE + outer_size) * sizeof(T) + arrays * 128);
         Buffers b;
         b.blocks.resize(flow.blocks);
@@ -404,6 +460,7 @@ template <class T, class Spline> struct Evaluation {
         b.c = arena.get<T>(std::size_t(STRIDE) * flow.dims_c);
         b.logdet = arena.get<T>(STRIDE);
         b.y = arena.get<T>(std::size_t(STRIDE) * flow.dims);
+        b.few = arena.get<T>(std::size_t(STRIDE) * n_params);
         if (backward) {
             b.gx = arena.get<T>(std::size_t(STRIDE) * flow.dims);
             b.gc = arena.get<T>(std::size_t(STRIDE) * flow.dims_c);
@@ -453,6 +510,39 @@ template <class T, class Spline> struct Evaluation {
             M::store(block.inside + v * W, inside);
         }
     }
+    // the same for less than W samples. All components are evaluated together, and nothing is stored for
+    // the backward pass
+    void spline_few(int n_trafo, const int64_t* trafo, int m, const T* params, Block& block, Buffers& b) const {
+        const int n = n_trafo * m;
+        T sum[W] = {};
+        bool inside[W];
+        std::fill(inside, inside + W, true);
+        for (int first = 0; first < n; first += W) {
+            const int lanes = std::min(W, n - first);
+            alignas(MADNIS_BYTES) T x[W] = {}, logdet[W];
+            for (int i = 0; i < lanes; ++i) {
+                const int j = (first + i) / m, s = (first + i) % m;
+                x[i] = b.x[trafo[j] * STRIDE + s];
+                inside[s] = inside[s] && x[i] >= bounds.low && x[i] <= bounds.high;
+                const T* p = params + std::ptrdiff_t(j) * n_params * STRIDE + s;
+                for (int k = 0; k < n_params; ++k) b.few[std::ptrdiff_t(k) * STRIDE + i] = p[std::ptrdiff_t(k) * STRIDE];
+            }
+            const Rows prob{b.few};
+            V y, l;
+            Spline::forward(bounds, flow.bins, flow.inverse, M::load(x), prob, Tape{prob, {block.tape}}, y, l);
+            M::store(x, y);
+            M::store(logdet, l);
+            for (int i = 0; i < lanes; ++i) {
+                b.y[first + i] = x[i];
+                sum[(first + i) % m] += logdet[i];
+            }
+        }
+        for (int s = 0; s < m; ++s) {
+            if (!inside[s]) continue;
+            for (int j = 0; j < n_trafo; ++j) b.x[trafo[j] * STRIDE + s] = b.y[j * m + s];
+            b.logdet[s] += sum[s];
+        }
+    }
     void spline_backward(int n_trafo, const int64_t* trafo, int vectors, T* params, T* grad, Block& block, Buffers& b) const {
         for (int v = 0; v < vectors; ++v) {
             const auto inside = M::load(block.inside + v * W) > 0;
@@ -479,7 +569,10 @@ template <class T, class Spline> struct Evaluation {
             }
     }
 
-    void forward(int64_t channel, int vectors, Buffers& b) const {
+    // evaluates m samples with the channels in b.segments. They are less than a full vector only if there
+    // is no backward pass afterwards
+    void forward(int m, Buffers& b) const {
+        const int vectors = (m + W - 1) / W;
         for (int v = 0; v < vectors; ++v) M::store(b.logdet + v * W, V{});
         for (int i = 0; i < flow.blocks; ++i) {
             const int k = step(i), n_trafo = flow.trafo_dims[k], n_cond = flow.dims - n_trafo;
@@ -495,12 +588,16 @@ template <class T, class Spline> struct Evaluation {
             }
             for (int j = 0; j < flow.dims_c; ++j) std::memcpy(in + std::ptrdiff_t(j) * STRIDE, b.c + std::ptrdiff_t(j) * STRIDE, bytes);
             for (int l = 0; l < flow.layers; ++l) {
-                const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + channel * n[l + 1] * n[l];
-                const T* bias = static_cast<const T*>(flow.biases[k * flow.layers + l]) + channel * n[l + 1];
-                multiply(n[l + 1], n[l], vectors, w, false, bias, block.h[l], block.h[l + 1]);
+                // in this order, because the last vector of a segment overlaps with the next one
+                for (const Segment& s : b.segments) {
+                    const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + s.channel * n[l + 1] * n[l];
+                    const T* bias = static_cast<const T*>(flow.biases[k * flow.layers + l]) + s.channel * n[l + 1];
+                    multiply(n[l + 1], n[l], s.end - s.begin, w, false, bias, block.h[l] + s.begin, block.h[l + 1] + s.begin);
+                }
                 if (l < flow.layers - 1) activate(n[l + 1], vectors, block.h[l + 1]);
             }
-            spline_forward(n_trafo, indices(k), vectors, block.h[flow.layers], block, b);
+            if (m < W) spline_few(n_trafo, indices(k), m, block.h[flow.layers], block, b);
+            else spline_forward(n_trafo, indices(k), vectors, block.h[flow.layers], block, b);
         }
     }
 
@@ -523,7 +620,7 @@ template <class T, class Spline> struct Evaluation {
                 outer(n[l + 1], n[l], m, g, block.h[l], gw[k * flow.layers + l], b.outer);
                 if (l == 0 && i == 0 && !need_input) return;
                 const T* w = static_cast<const T*>(flow.weights[k * flow.layers + l]) + channel * n[l + 1] * n[l];
-                multiply(n[l], n[l + 1], vectors, w, true, nullptr, g, next);
+                multiply(n[l], n[l + 1], vectors * W, w, true, nullptr, g, next);
                 std::swap(g, next);
                 if (l > 0)
                     for (int o = 0; o < n[l]; ++o)
@@ -563,19 +660,23 @@ struct Task {
 
 template <class T, class Spline>
 void run_forward(const MadnisFlow& flow, const int64_t* order, const int64_t* offsets, const T* x, const T* c, T* out, T* logdet) {
-    std::vector<Task> tasks;
-    for (int64_t ch = 0; ch < flow.channels; ++ch)
-        for (int64_t s = offsets[ch]; s < offsets[ch + 1]; s += CHUNK) tasks.push_back({ch, s, std::min(s + CHUNK, offsets[ch + 1]), 0});
+    const int64_t n = offsets[flow.channels];
     const Evaluation<T, Spline> eval(flow);
-    parallel(flow.threads, int64_t(tasks.size()), flow.gomp, [&](int64_t i) {
-        const Task& t = tasks[i];
+    parallel(flow.threads, (n + CHUNK - 1) / CHUNK, flow.gomp, [&](int64_t i) {
         auto b = eval.buffers(false);
-        const int m = int(t.end - t.begin), vectors = (m + eval.W - 1) / eval.W;
-        eval.load(flow.dims, m, vectors, order + t.begin, x, b.x);
-        if (c) eval.load(flow.dims_c, m, vectors, order + t.begin, c, b.c);
-        eval.forward(t.channel, vectors, b);
-        eval.save(flow.dims, m, order + t.begin, b.x, out);
-        eval.save(1, m, order + t.begin, b.logdet, logdet);
+        const int64_t begin = i * CHUNK, end = std::min(begin + CHUNK, n);
+        const int m = int(end - begin), vectors = (m + eval.W - 1) / eval.W;
+        int64_t channel = std::upper_bound(offsets, offsets + flow.channels + 1, begin) - offsets - 1;
+        for (int64_t s = begin; s < end; ++channel) {
+            const int64_t next = std::min(offsets[channel + 1], end);
+            if (next > s) b.segments.push_back({channel, int(s - begin), int(next - begin)});
+            s = next;
+        }
+        eval.load(flow.dims, m, vectors, order + begin, x, b.x);
+        if (c) eval.load(flow.dims_c, m, vectors, order + begin, c, b.c);
+        eval.forward(m, b);
+        eval.save(flow.dims, m, order + begin, b.x, out);
+        eval.save(1, m, order + begin, b.logdet, logdet);
     });
 }
 
@@ -630,7 +731,8 @@ void run_backward(
             const int m = int(std::min<int64_t>(CHUNK, t.end - s)), vectors = (m + eval.W - 1) / eval.W;
             eval.load(flow.dims, m, vectors, order + s, x, b.x);
             if (c) eval.load(flow.dims_c, m, vectors, order + s, c, b.c);
-            eval.forward(t.channel, vectors, b);
+            b.segments = {{t.channel, 0, vectors * eval.W}};
+            eval.forward(vectors * eval.W, b);
             eval.load(flow.dims, m, vectors, order + s, grad_out, b.gx);
             eval.load(1, m, vectors, order + s, grad_logdet, b.gl);
             std::fill(b.gc, b.gc + std::ptrdiff_t(flow.dims_c) * eval.STRIDE, T(0));
@@ -758,3 +860,5 @@ MADNIS_EXPORT int madnis_supported() {
 #endif
     return 1;
 }
+
+#include "sampler.h"
