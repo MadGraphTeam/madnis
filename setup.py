@@ -51,7 +51,7 @@ setup(
             sources=["madnis/native/kernels.cpp"],
             depends=[
                 f"madnis/native/{name}.h"
-                for name in ("transforms", "sampler", "trainer", "madnis")
+                for name in ("transforms", "sampler", "trainer", "vegas", "madnis")
             ],
             extra_compile_args=FLAGS + flags,
             language="c++",

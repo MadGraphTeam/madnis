@@ -42,6 +42,9 @@ extern "C" {
     fn madnis_trainer_train(
         trainer: *mut RawTrainer, n: i64, f: *const f64, y: *const f64, prior: *const f64, loss: *mut f64,
     ) -> c_int;
+    fn madnis_trainer_adapt_grid(
+        trainer: *mut RawTrainer, n: i64, f: *const f64, y: *const f64, prior: *const f64,
+    ) -> c_int;
     fn madnis_trainer_replay(trainer: *mut RawTrainer, n: i64, loss: *mut f64) -> c_int;
     fn madnis_trainer_integral(trainer: *const RawTrainer, integral: *mut f64, error: *mut f64) -> c_int;
     fn madnis_trainer_sampler(trainer: *const RawTrainer, sampler: *mut *mut Raw) -> c_int;
@@ -327,6 +330,23 @@ impl Trainer {
     /// is the input of the channel weight network with `n * weight_dims` elements, or `None` if it is `x`.
     /// `prior` contains `n * channels` prior channel weights.
     pub fn train(&mut self, f: &[f64], y: Option<&[f64]>, prior: Option<&[f64]>) -> Result<f64, Error> {
+        let (n, y, prior) = self.pointers(f, y, prior)?;
+        let mut loss = 0.0;
+        check(unsafe { madnis_trainer_train(self.raw.as_ptr(), n, f.as_ptr(), y, prior, &mut loss) })?;
+        Ok(loss)
+    }
+
+    /// Adapts a VEGAS grid to these points and initializes the flow with it, which needs much less points than
+    /// the training. This can only be done for a new flow, in the first steps instead of `train`. The points
+    /// for the next step are then sampled with the grid
+    pub fn adapt_grid(&mut self, f: &[f64], y: Option<&[f64]>, prior: Option<&[f64]>) -> Result<(), Error> {
+        let (n, y, prior) = self.pointers(f, y, prior)?;
+        check(unsafe { madnis_trainer_adapt_grid(self.raw.as_ptr(), n, f.as_ptr(), y, prior) })
+    }
+
+    fn pointers(
+        &self, f: &[f64], y: Option<&[f64]>, prior: Option<&[f64]>,
+    ) -> Result<(i64, *const f64, *const f64), Error> {
         let n = f.len();
         if let Some(y) = y {
             check_size("y", y.len(), n * self.weight_dims())?;
@@ -334,10 +354,7 @@ impl Trainer {
         if let Some(prior) = prior {
             check_size("prior", prior.len(), n * self.channels())?;
         }
-        let (y, prior) = (y.map_or(null(), |v| v.as_ptr()), prior.map_or(null(), |v| v.as_ptr()));
-        let mut loss = 0.0;
-        check(unsafe { madnis_trainer_train(self.raw.as_ptr(), n as i64, f.as_ptr(), y, prior, &mut loss) })?;
-        Ok(loss)
+        Ok((n as i64, y.map_or(null(), |v| v.as_ptr()), prior.map_or(null(), |v| v.as_ptr())))
     }
 
     /// Does one training step with `n` stored points of former steps, and returns the loss. This needs the

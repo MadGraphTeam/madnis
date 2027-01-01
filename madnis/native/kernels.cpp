@@ -890,4 +890,5 @@ MADNIS_EXPORT int madnis_supported() {
 }
 
 #include "sampler.h"
+#include "vegas.h"
 #include "trainer.h"

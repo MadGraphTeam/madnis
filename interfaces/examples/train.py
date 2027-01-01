@@ -17,6 +17,9 @@ def function(x):
 trainer = Trainer(dims=4, channels=3, learning_rate=1e-3, threads=2)
 for step in range(300):
     x, channel = trainer.sample(1024)
+    if step < 5:  # fast start with a VEGAS grid
+        trainer.adapt_grid(function(x))
+        continue
     loss = trainer.train(function(x))
     if step % 50 == 0:
         print(f"step {step}, loss {loss:.6f}")

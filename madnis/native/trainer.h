@@ -1,7 +1,8 @@
 // Implementation of the training in madnis.h. This file is included at the end of kernels.cpp.
 //
 // The program asks for points, evaluates its function, and returns the values. The training step is the
-// same as in Integrator.train_step: gradient of the loss, and one step of the Adam optimizer.
+// same as in Integrator.train_step: gradient of the loss, and one step of the Adam optimizer. Before, the
+// flow can be initialized with a VEGAS grid, as with the class VegasPreTraining.
 
 #include <cstdio>
 #include <deque>
@@ -313,6 +314,7 @@ template <class T> struct Storage {
 struct madnis_trainer {
     virtual ~madnis_trainer() = default;
     virtual void sample(int64_t n, double* x, int64_t* channel) = 0;
+    virtual void adapt_grid(int64_t n, const double* f, const double* y, const double* prior) = 0;
     virtual double train(int64_t n, const double* f, const double* y, const double* prior) = 0;
     virtual double replay(int64_t n) = 0;
     virtual madnis::Model result() const = 0;
@@ -330,13 +332,19 @@ namespace {
 
 template <class T> class Training : public madnis_trainer {
 public:
-    Training(Model start, Random random, Options& options)
-        : madnis_trainer(std::move(start)), random_(random), pool_(model.flow.threads),
+    Training(Model start, Random random, Options& options, bool loaded)
+        : madnis_trainer(std::move(start)), trained_(loaded), random_(random), pool_(model.flow.threads),
           storage_(model.channels), capacity_(options.integer("buffer", 0, 0, int64_t(1) << 40)) {
         // the KL divergence does not train the channel weights
         variance_loss_ = options.choice("loss", {"kl", "variance"}, model.channels > 1) == 1;
         history.length = std::size_t(options.integer("history", 20, 1, 1 << 20));
         learning_rate = options.number("learning_rate", 1e-3, 0, 1e10);
+        if (!loaded) {
+            // the number of bins can only be reduced for the splines
+            const int bins = model.flow.bins;
+            vegas_bins_ = int(options.integer("vegas_bins", std::max(64, bins), bins, 1 << 16));
+            vegas_damping_ = options.number("vegas_damping", 0.7, 0, 100);
+        }
         add_parameters(model.weights, model.biases);
         n_flow_ = parameters_.size();
         if (variance_loss_ && model.channels > 1) add_parameters(model.cw_weights, model.cw_biases);
@@ -358,12 +366,26 @@ public:
         const Pool::Use use(pool_);
         waiting_ = false;
         batch_.resize(split(n));
-        const std::size_t size = std::size_t(n) * model.flow.dims;
-        std::vector<T> r(size);
-        for (T& value : r) value = uniform<T>(random_);
-        const std::vector<T> logdet = transform(batch_, r, batch_.x, true);
+        const int dims = model.flow.dims;
+        const std::size_t size = std::size_t(n) * dims;
         batch_.log_q.resize(n);
-        for (int64_t i = 0; i < n; ++i) batch_.log_q[i] = -double(logdet[i]);
+        if (grid_) {
+            // the grid has a better resolution than the flow, as long as the flow was not trained
+            std::vector<double> point(dims);
+            grid_r_.resize(size);
+            batch_.x.resize(size);
+            for (double& value : grid_r_) value = uniform<double>(random_);
+            for (int64_t i = 0; i < n; ++i) {
+                batch_.log_q[i] = std::log(grid_->sample(batch_.channel[i], &grid_r_[i * dims], point.data()));
+                std::copy(point.begin(), point.end(), batch_.x.begin() + i * dims);
+            }
+        } else {
+            std::vector<T> r(size);
+            for (T& value : r) value = uniform<T>(random_);
+            const std::vector<T> logdet = transform(batch_, r, batch_.x, true);
+            for (int64_t i = 0; i < n; ++i) batch_.log_q[i] = -double(logdet[i]);
+        }
+        from_flow_ = !grid_;
         // rounding can give one, where many functions are singular
         const T last = std::nextafter(T(1), T(0));
         for (T& value : batch_.x) value = std::min(value, last);
@@ -372,43 +394,32 @@ public:
         waiting_ = true;
     }
 
-    double train(int64_t n, const double* f, const double* y, const double* prior) override {
-        if (!waiting_)
-            throw std::runtime_error("There are no points, which have to be sampled before every training step");
-        if (n != batch_.n) {
-            const std::string expected = std::to_string(batch_.n);
-            throw std::runtime_error("Expected " + expected + " values for the sampled points, but got " + std::to_string(n));
-        }
-        const int channels = model.channels;
-        if (channels == 1) prior = nullptr;
-        check(f, prior);
-        const bool network = model.weight_layers > 0;
-        const std::size_t weight_dims = network ? std::size_t(model.weight_units[0]) : 0;
-        if (network && !y && weight_dims != std::size_t(model.flow.dims))
-            throw std::runtime_error("The input of the channel weights is missing");
-        if (capacity_ > 0 && stored_ && bool(prior) != has_prior_)
-            throw std::runtime_error("The prior channel weights are needed in all training steps or in none of them");
-
+    void adapt_grid(int64_t n, const double* f, const double* y, const double* prior) override {
+        if (trained_) throw std::runtime_error("The VEGAS grid can only be adapted before the training of the flow");
         const Pool::Use use(pool_);
-        batch_.value.resize(n);
-        for (int64_t i = 0; i < n; ++i) batch_.value[i] = f[i] * std::exp(-batch_.log_q[i]);
-        batch_.prior.assign(prior, prior ? prior + n * channels : prior);
-        batch_.y.assign(weight_dims * n, T(0));
-        for (int64_t i = 0; network && i < n; ++i) {
-            // y might not be defined at points that do not contribute
-            if (f[i] == 0) continue;
-            for (std::size_t j = 0; j < weight_dims; ++j) {
-                const std::size_t k = i * weight_dims + j;
-                batch_.y[k] = y ? T(y[k]) : batch_.x[k];
-            }
+        const std::vector<T> alpha = receive(n, f, y, prior);
+        const MadnisFlow& flow = model.flow;
+        if (!grid_) {
+            // the points are from the untrained flow, which does not change the random numbers
+            grid_.reset(new VegasGrid(model.channels, flow.dims, vegas_bins_));
+            grid_r_.assign(batch_.x.begin(), batch_.x.end());
         }
-        const std::vector<T> alpha = channel_weights(batch_);
-        add_to_history(alpha);
-        const double loss = optimize(batch_, alpha, std::vector<double>(n, 1.0));
-        for (int64_t i = 0; capacity_ > 0 && i < n; ++i) storage_[batch_.channel[i]].add(batch_, i, capacity_);
-        stored_ = true;
-        has_prior_ = prior;
-        waiting_ = false;
+        std::vector<double> weights(n);
+        for (int64_t i = 0; i < n; ++i) weights[i] = double(alpha[i]) * batch_.value[i];
+        for (int c = 0; c < model.channels; ++c) {
+            const int64_t begin = batch_.offsets[c], end = batch_.offsets[c + 1];
+            if (begin == end) continue;
+            grid_->adapt(c, end - begin, &grid_r_[begin * flow.dims], &weights[begin], vegas_damping_);
+        }
+        initialize_flow();
+        store(prior);
+    }
+
+    double train(int64_t n, const double* f, const double* y, const double* prior) override {
+        const Pool::Use use(pool_);
+        const std::vector<T> alpha = receive(n, f, y, prior);
+        const double loss = optimize(batch_, alpha, from_flow_ ? std::vector<double>(n, 1.0) : density_ratio(batch_));
+        store(prior);
         return loss;
     }
 
@@ -432,12 +443,7 @@ public:
                 Storage<T>::put(storage.points.log_q, from, size, batch.log_q, to);
             }
         }
-        // the density of the flow has changed since the points were sampled
-        std::vector<T> r;
-        const std::vector<T> logdet = transform(batch, batch.x, r, false);
-        std::vector<double> ratio(batch.n);
-        for (int64_t i = 0; i < batch.n; ++i) ratio[i] = std::exp(double(logdet[i]) - batch.log_q[i]);
-        return optimize(batch, channel_weights(batch), ratio);
+        return optimize(batch, channel_weights(batch), density_ratio(batch));
     }
 
     Model result() const override {
@@ -451,6 +457,68 @@ public:
     }
 
 private:
+    // takes the values for the sampled points, and returns the channel weights
+    std::vector<T> receive(int64_t n, const double* f, const double* y, const double* prior) {
+        if (!waiting_)
+            throw std::runtime_error("There are no points, which have to be sampled before every training step");
+        if (n != batch_.n) {
+            const std::string expected = std::to_string(batch_.n);
+            throw std::runtime_error("Expected " + expected + " values for the sampled points, but got " + std::to_string(n));
+        }
+        const int channels = model.channels;
+        if (channels == 1) prior = nullptr;
+        check(f, prior);
+        const bool network = model.weight_layers > 0;
+        const std::size_t weight_dims = network ? std::size_t(model.weight_units[0]) : 0;
+        if (network && !y && weight_dims != std::size_t(model.flow.dims))
+            throw std::runtime_error("The input of the channel weights is missing");
+        if (capacity_ > 0 && stored_ && bool(prior) != has_prior_)
+            throw std::runtime_error("The prior channel weights are needed in all training steps or in none of them");
+
+        batch_.value.resize(n);
+        for (int64_t i = 0; i < n; ++i) batch_.value[i] = f[i] * std::exp(-batch_.log_q[i]);
+        batch_.prior.assign(prior, prior ? prior + n * channels : prior);
+        batch_.y.assign(weight_dims * n, T(0));
+        for (int64_t i = 0; network && i < n; ++i) {
+            // y might not be defined at points that do not contribute
+            if (f[i] == 0) continue;
+            for (std::size_t j = 0; j < weight_dims; ++j) {
+                const std::size_t k = i * weight_dims + j;
+                batch_.y[k] = y ? T(y[k]) : batch_.x[k];
+            }
+        }
+        const std::vector<T> alpha = channel_weights(batch_);
+        add_to_history(alpha);
+        return alpha;
+    }
+    // finishes a step with the sampled points
+    void store(const double* prior) {
+        for (int64_t i = 0; capacity_ > 0 && i < batch_.n; ++i) storage_[batch_.channel[i]].add(batch_, i, capacity_);
+        stored_ = true;
+        has_prior_ = prior && model.channels > 1;
+        waiting_ = false;
+    }
+
+    // Sets the last biases of the subnets so that every dimension is transformed once as by the grid. The
+    // weights of these layers are still zero
+    void initialize_flow() {
+        const MadnisFlow& flow = model.flow;
+        const int params = model.params();
+        std::vector<bool> done(flow.dims);
+        for (int k = 0; k < flow.blocks; ++k) {
+            T* biases = model.biases.values<T>()[(k + 1) * flow.layers - 1].data();
+            for (int i = 0; i < model.trafo_dims[k]; ++i) {
+                const int d = int(model.indices[k * flow.dims + i]);
+                if (done[d]) continue;
+                done[d] = true;
+                for (int c = 0; c < model.channels; ++c) {
+                    const auto values = grid_to_spline(flow, grid_->get(c, d), vegas_bins_);
+                    std::copy(values.begin(), values.end(), biases + (c * model.trafo_dims[k] + i) * params);
+                }
+            }
+        }
+    }
+
     struct Parameter {
         std::vector<T>* value;
         std::vector<T> grad, mean, square;
@@ -473,6 +541,15 @@ private:
             nullptr, nullptr, nullptr, nullptr
         );
         return logdet;
+    }
+
+    // density of the flow divided by the one that was used to sample the points
+    std::vector<double> density_ratio(const Batch<T>& batch) {
+        std::vector<T> r;
+        const std::vector<T> logdet = transform(batch, batch.x, r, false);
+        std::vector<double> ratio(batch.n);
+        for (int64_t i = 0; i < batch.n; ++i) ratio[i] = std::exp(double(logdet[i]) - batch.log_q[i]);
+        return ratio;
     }
 
     // the same number of points for every channel that is used
@@ -645,6 +722,9 @@ private:
         std::vector<T> grad_log_q, grad_alpha;
         const double value = loss(batch, alpha, ratio, grad_log_q, grad_alpha);
         if (std::isnan(value)) return value; // the function is zero for all points
+        trained_ = true;
+        from_flow_ = false;
+        grid_.reset();
         const std::vector<T> zero(batch.x.size());
         flow_.inverse = false;
         run_flow<T>(
@@ -703,6 +783,11 @@ private:
     }
 
     MadnisFlow flow_;
+    std::unique_ptr<VegasGrid> grid_; // after the first adaptation, until the training of the flow starts
+    std::vector<double> grid_r_; // random numbers for the sampled points
+    int vegas_bins_ = 0;
+    double vegas_damping_ = 0;
+    bool trained_;
     Random random_;
     Pool pool_;
     bool variance_loss_;
@@ -713,6 +798,7 @@ private:
     int64_t step_ = 0;
     Batch<T> batch_;
     bool waiting_ = false; // for the values of the function
+    bool from_flow_ = false; // the sampled points have the density of the current flow
     std::vector<Storage<T>> storage_;
     int64_t capacity_;
     bool stored_ = false, has_prior_ = false;
@@ -727,8 +813,8 @@ madnis_trainer* new_trainer(const char* path, int dims, int channels, const char
     if (model.flow.channels != model.channels) throw std::runtime_error("Flows with channel groups cannot be trained");
     const bool twice = options.choice("precision", {"single", "double"}) == 1;
     std::unique_ptr<madnis_trainer> trainer;
-    if (twice) trainer.reset(new Training<double>(std::move(model), random, options));
-    else trainer.reset(new Training<float>(std::move(model), random, options));
+    if (twice) trainer.reset(new Training<double>(std::move(model), random, options, path));
+    else trainer.reset(new Training<float>(std::move(model), random, options, path));
     options.finish(path);
     return trainer.release();
 }
@@ -758,6 +844,11 @@ int madnis_trainer_sample(madnis_trainer* trainer, int64_t n, double* x, int64_t
         if (!channel && trainer->model.channels > 1) throw std::runtime_error("The array for the channels is missing");
         trainer->sample(n, x, channel);
     });
+}
+int madnis_trainer_adapt_grid(
+    madnis_trainer* trainer, int64_t n, const double* f, const double* y, const double* prior
+) {
+    return guard([&] { trainer->adapt_grid(n, f, y, prior); });
 }
 int madnis_trainer_train(
     madnis_trainer* trainer, int64_t n, const double* f, const double* y, const double* prior, double* loss

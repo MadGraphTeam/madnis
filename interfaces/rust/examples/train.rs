@@ -13,6 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for step in 0..300 {
         let (x, _channel) = trainer.sample(1024)?;
         let f: Vec<f64> = x.chunks(4).map(function).collect();
+        if step < 5 {
+            trainer.adapt_grid(&f, None, None)?; // fast start with a VEGAS grid
+            continue;
+        }
         let loss = trainer.train(&f, None, None)?;
         if step % 50 == 0 {
             println!("step {step}, loss {loss:.6}");

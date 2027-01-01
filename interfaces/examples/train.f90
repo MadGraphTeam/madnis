@@ -15,8 +15,12 @@ program train
       do i = 1, n
          f(i) = func(x(:, i))
       end do
+      if (step <= 5) then ! fast start with a VEGAS grid
+         call trainer%adapt_grid(f)
+         cycle
+      end if
       call trainer%train(f, loss=loss)
-      if (mod(step, 50) == 1) print "(a, i0, a, f9.6)", "step ", step, ", loss ", loss
+      if (mod(step, 50) == 0) print "(a, i0, a, f9.6)", "step ", step, ", loss ", loss
    end do
    call trainer%integral(integral, error)
    print "(a, f11.8, a, f11.8)", "integral ", integral, " +- ", error

@@ -103,6 +103,7 @@ and for a new flow, with the same default values as in python:
   weight_dims    input dimension of the channel weights, by default the dimension of x. 0 for channel
                  weights that are not trained
   weight_units, weight_layers  size of the channel weight network, 32 and 3
+  vegas_bins, vegas_damping    bins per dimension and damping for madnis_trainer_adapt_grid, 64 and 0.7
 */
 typedef struct madnis_trainer madnis_trainer;
 
@@ -131,6 +132,13 @@ Does one training step for these points.
 */
 MADNIS_API int madnis_trainer_train(madnis_trainer* trainer, int64_t n, const double* f, const double* y,
                                     const double* prior, double* loss);
+/*
+Adapts a VEGAS grid to these points and initializes the flow with it, which needs much less points than the
+training. This can only be done for a new flow, in the first steps instead of madnis_trainer_train. The
+points for the next step are then sampled with the grid. The arguments are the same.
+*/
+MADNIS_API int madnis_trainer_adapt_grid(madnis_trainer* trainer, int64_t n, const double* f, const double* y,
+                                         const double* prior);
 /* Does one training step for n stored points of former steps, which saves evaluations of an expensive f */
 MADNIS_API int madnis_trainer_replay(madnis_trainer* trainer, int64_t n, double* loss);
 /* Integral of f and its error from the last training steps, to follow the training. Use a sampler for the
@@ -229,6 +237,9 @@ public:
         double loss;
         check(madnis_trainer_train(get(), n, f, y, prior, &loss));
         return loss;
+    }
+    void adapt_grid(int64_t n, const double* f, const double* y = nullptr, const double* prior = nullptr) {
+        check(madnis_trainer_adapt_grid(get(), n, f, y, prior));
     }
     double replay(int64_t n) {
         double loss;

@@ -19,6 +19,10 @@ int main(int, char** argv) {
     for (int step = 0; step < 300; ++step) {
         trainer.sample(n, x.data(), channel.data());
         for (int64_t i = 0; i < n; ++i) f[i] = function(&x[i * trainer.dims()]);
+        if (step < 5) { // fast start with a VEGAS grid
+            trainer.adapt_grid(n, f.data());
+            continue;
+        }
         const double loss = trainer.train(n, f.data());
         if (step % 50 == 0) std::printf("step %d, loss %f\n", step, loss);
     }

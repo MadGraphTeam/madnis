@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ from madnis.integrator import (
     stratified_variance,
 )
 from madnis.integrator.integrator import SampleBatch
+from madnis.integrator.vegas_grid import VegasGrid
 from madnis.nn import Flow
 from madnis.sampler import Sampler, cpu_library
 from madnis.trainer import Trainer
@@ -163,6 +165,91 @@ def test_new_flow(tmp_path, dims, channels, options):
     np.testing.assert_allclose(prob, 1.0)
 
 
+@pytest.mark.parametrize("spline", ["rqs", "quadratic", "affine"])
+@pytest.mark.parametrize("dims, channels", [(1, 1), (3, 1), (5, 3)])
+def test_vegas(dims, channels, spline):
+    """Compares the VEGAS grid, the initialized flow and the first loss with python"""
+
+    def peaks(x):
+        narrow = torch.exp(-200 * (x - 0.3).square().sum(dim=1))
+        return narrow + (x[:, 0] - 0.1) * torch.exp(-3 * (x - 0.7).square().sum(dim=1))
+
+    trainer = Trainer(
+        dims,
+        channels,
+        spline=spline,
+        precision="double",
+        buffer=10000,
+        vegas_damping=0.8,
+        weight_dims=0,
+    )
+    multichannel = channels > 1
+    integrator = Integrator(
+        Integrand(peaks, dims, channel_count=channels if multichannel else None),
+        dtype=torch.float64,
+        flow_kwargs=dict(spline=spline),
+        train_channel_weights=False,
+    )
+    grid = VegasGrid(channels, dims, 64)
+
+    def sample():
+        """points from C++, and their random numbers and density for the grid"""
+        x, channel = (torch.from_numpy(array) for array in trainer.sample(2000))
+        edges = grid.grid[channel]
+        index = torch.searchsorted(edges, x[:, :, None], right=True) - 1
+        left = edges.gather(2, index)[:, :, 0]
+        width = edges.gather(2, index + 1)[:, :, 0] - left
+        r = (index[:, :, 0] + (x - left) / width) / 64
+        return x, channel, r, 1 / (64 * width).prod(dim=1)
+
+    for _ in range(4):
+        x, channel, r, q = sample()
+        f = peaks(x)
+        trainer.adapt_grid(f.numpy())
+        for i in range(channels):
+            mask = channel == i
+            grid.add_training_data(i, r[mask], (f / q)[mask].square())
+            grid.adapt(i, 0.8)
+        batch = SampleBatch(x, None, q, f, channel if multichannel else None, None)
+        _, *history = integrator._compute_integral(batch)
+        integrator.integration_history.store(*(t[None] for t in history))
+        np.testing.assert_allclose(trainer.integral(), integrator.integral(), rtol=1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # narrow bins
+        integrator.flow.init_with_grid(grid.grid if multichannel else grid.grid[0])
+
+    x = torch.rand(300, dims, dtype=torch.float64)
+    channel = torch.randint(channels, (300,))
+    _, prob = trainer.sampler().prob(x.numpy(), channel.numpy())
+    with torch.no_grad():
+        expected = integrator.flow.prob(x, channel=channel if multichannel else None)
+    np.testing.assert_allclose(prob, expected, rtol=1e-8)
+    assert prob.max() > 1.4
+
+    # the first points for the training are still from the grid
+    x, channel, _, q = sample()
+    f = peaks(x)
+    loss = trainer.train(f.numpy())
+    batch = SampleBatch(x, None, q, f, channel if multichannel else None, None)
+    expected, *_ = integrator._optimization_step(batch)
+    np.testing.assert_allclose(loss, expected, rtol=1e-9)
+
+
+def test_replay_before_training():
+    """The flow changes after the points were sampled"""
+    trainers = [Trainer(3, precision="double", buffer=500) for _ in range(2)]
+    for trainer in trainers:
+        x, _ = trainer.sample(500)
+        trainer.train(function(x))
+    x, _ = trainers[0].sample(500)
+    _, prob = trainers[0].sampler().prob(x, 0)
+    trainers[0].replay(500)
+    _, prob_test = trainers[0].sampler().prob(x, 0)
+    f = function(x) / np.mean(function(x) / prob)
+    expected = np.mean(f / prob * np.log(f / prob_test))
+    assert trainers[0].train(function(x)) == pytest.approx(expected, rel=1e-9)
+
+
 def integrate(sampler, function, n=100000):
     """Returns the integral and its error"""
     channel = sampler.select_channels((np.arange(n) + 0.5) / n)
@@ -216,9 +303,9 @@ def test_units(tmp_path, channels, loss):
     files = []
     for scale in (1.0, 2.0**-100, 2.0**100):
         trainer = Trainer(2, channels, loss=loss)
-        for _ in range(5):
+        for step in range(8):
             x, _ = trainer.sample(200)
-            trainer.train(scale * function(x))
+            (trainer.adapt_grid if step < 3 else trainer.train)(scale * function(x))
         trainer.save(tmp_path / "flow")
         # the channel probabilities are not normalized
         probs = trainer.sampler().channel_probs
@@ -238,6 +325,10 @@ def test_zero_and_constant_functions(tmp_path):
     assert np.sum(before != after) == 3  # variances of the channels
     np.testing.assert_allclose(trainer.sampler().channel_probs, 1 / 3)
     assert trainer.integral() == (0.0, pytest.approx(0.0, abs=1e-100))
+    trainer.sample(100)
+    trainer.adapt_grid(np.zeros(100))
+    _, prob = trainer.sampler().prob(np.random.rand(10, 2), 0)
+    np.testing.assert_allclose(prob, 1.0)
 
     # one channel without contribution
     trainer = Trainer(2, 3, loss="kl")
@@ -282,6 +373,7 @@ def test_learning_rate(tmp_path):
         (dict(spline="cubic"), "option spline cannot be cubic"),
         (dict(buffer="1 2"), "Expected name=value in the options, but got 2"),
         (dict(channels=0), "must be positive"),
+        (dict(bins=20, vegas_bins=10), "option vegas_bins cannot be 10"),
     ],
 )
 def test_invalid_options(options, message):
@@ -325,6 +417,8 @@ def test_errors(tmp_path):
     # the same points can still be used
     trainer.train(f, y, prior)
     trainer.sample(5)
+    with pytest.raises(RuntimeError, match="only be adapted before the training"):
+        trainer.adapt_grid(f, y, prior)
     with pytest.raises(RuntimeError, match="needed in all training steps or in none"):
         trainer.train(f, y)
     with pytest.raises(RuntimeError, match="only stored with the option buffer"):
@@ -333,6 +427,10 @@ def test_errors(tmp_path):
     trainer.save(path)
     with pytest.raises(RuntimeError, match="units, or it cannot be changed"):
         Trainer(path=path, units=3)
+    loaded = Trainer(path=path)
+    loaded.sample(5)
+    with pytest.raises(RuntimeError, match="only be adapted before the training"):
+        loaded.adapt_grid(f, y, prior)
     Flow(3, dims_c=1).export(path)
     with pytest.raises(RuntimeError, match="condition cannot be trained"):
         Trainer(path=path)

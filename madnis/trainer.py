@@ -95,22 +95,33 @@ class Trainer(Library):
         Returns:
             value of the loss. It is nan if the function is zero for all points
         """
+        loss = c_double()
+        self._step("madnis_trainer_train", f, y, prior, byref(loss))
+        return loss.value
+
+    def adapt_grid(
+        self,
+        f: np.ndarray,
+        y: np.ndarray | None = None,
+        prior: np.ndarray | None = None,
+    ):
+        """
+        Adapts a VEGAS grid to the points from ``sample`` and initializes the flow with it, which
+        needs much less points than the training. This can only be done for a new flow, in the first
+        steps instead of ``train``. The points for the next step are then sampled with the grid. See
+        ``train`` for the arguments.
+        """
+        self._step("madnis_trainer_adapt_grid", f, y, prior)
+
+    def _step(self, name: str, f: np.ndarray, y, prior, *args):
+        """Calls a function of the library with the values for the sampled points"""
         n = len(f)
         f = as_array("f", f, np.float64, (n,))
         y = as_array("y", y, np.float64, (n, self.weight_dims))
         prior = as_array("prior", prior, np.float64, (n, self.channels))
-        loss = c_double()
-        self._check(
-            self._library.madnis_trainer_train(
-                self._handle,
-                c_int64(n),
-                pointer(f),
-                pointer(y),
-                pointer(prior),
-                byref(loss),
-            )
-        )
-        return loss.value
+        function = getattr(self._library, name)
+        arrays = (pointer(array) for array in (f, y, prior))
+        self._check(function(self._handle, c_int64(n), *arrays, *args))
 
     def replay(self, n: int) -> float:
         """

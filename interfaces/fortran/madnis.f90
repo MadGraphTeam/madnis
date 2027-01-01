@@ -40,6 +40,7 @@ module madnis
       procedure :: free => trainer_free
       procedure :: set_learning_rate => trainer_set_learning_rate
       procedure :: sample => trainer_sample
+      procedure :: adapt_grid => trainer_adapt_grid
       procedure :: train => trainer_train
       procedure :: replay => trainer_replay
       procedure :: integral => trainer_integral
@@ -181,6 +182,12 @@ module madnis
          integer(c_int64_t), value :: n
          real(c_double), intent(in) :: f(*)
          real(c_double), intent(out) :: loss
+      end function
+      integer(c_int) function c_trainer_adapt_grid(trainer, n, f, y, prior) bind(c, name="madnis_trainer_adapt_grid")
+         import
+         type(c_ptr), value :: trainer, y, prior
+         integer(c_int64_t), value :: n
+         real(c_double), intent(in) :: f(*)
       end function
       integer(c_int) function c_trainer_replay(trainer, n, loss) bind(c, name="madnis_trainer_replay")
          import
@@ -587,6 +594,32 @@ contains
          return
       end if
       if (present(loss)) loss = c_loss
+      call finish(.false., "", ierr)
+   end subroutine
+
+   ! adapts a VEGAS grid to these points and initializes the flow with it, before the first call of train
+   subroutine trainer_adapt_grid(self, f, y, prior, ierr)
+      class(madnis_trainer), intent(inout) :: self
+      real(c_double), intent(in), contiguous :: f(:)
+      real(c_double), intent(in), optional, contiguous, target :: y(:, :), prior(:, :)
+      integer, intent(out), optional :: ierr
+      type(c_ptr) :: y_pointer, prior_pointer
+      logical :: valid
+      valid = c_associated(self%handle)
+      if (present(y)) valid = valid .and. size(y, 1) == self%weight_dims .and. size(y, 2) == size(f)
+      if (present(prior)) valid = valid .and. size(prior, 1) == self%channels .and. size(prior, 2) == size(f)
+      if (.not. valid) then
+         call finish(.true., "adapt_grid: there is no flow or the sizes of the arrays are wrong", ierr)
+         return
+      end if
+      y_pointer = c_null_ptr
+      prior_pointer = c_null_ptr
+      if (present(y)) y_pointer = c_loc(y)
+      if (present(prior)) prior_pointer = c_loc(prior)
+      if (c_trainer_adapt_grid(self%handle, size(f, kind=c_int64_t), f, y_pointer, prior_pointer) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
       call finish(.false., "", ierr)
    end subroutine
 
