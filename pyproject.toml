@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "madnis"
-version = "1.0.0"
+version = "2.0.0"
 authors = [
   { name="Ramon Winterhalder", email="ramon.winterhalder@unimi.it" },
   { name="Theo Heimel", email="theo.heimel@uclouvain.be" },
@@ -23,11 +23,20 @@ dependencies = [
   "torchtestcase",
 ]
 
-[project.optional-dependencies]
-vegas = ["vegas"]
+
+[tool.setuptools.packages.find]
+include = ["madnis*"]
+
+[tool.setuptools.package-data]
+"madnis.native" = ["*.h", "*.cu"]
 
 [tool.black]
 line-length = 88
+target-version = ["py311"]
+
+[tool.pytest.ini_options]
+# the tutorial code in docs/ is tested separately with "pytest docs"
+testpaths = ["tests"]
 
 [tool.coverage.run]
 source = ["madnis"]
@@ -38,5 +47,6 @@ atomic = true
 line_length = 88
 
 [project.urls]
-Homepage = "https://github.com/madgraph-ml/madnis"
-Issues = "https://github.com/madgraph-ml/madnis/issues"
+Homepage = "https://github.com/MadGraphTeam/madnis"
+Documentation = "https://madnis.madgraph.org"
+Issues = "https://github.com/MadGraphTeam/madnis/issues"

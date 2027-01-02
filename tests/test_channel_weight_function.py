@@ -142,15 +142,31 @@ def test_vegas_sample_without_integrand():
     _, expected_alphas = two_peaks_with_prior(samples.x, samples.channels)
     torch.testing.assert_close(samples.alphas, expected_alphas)
 
-    # without channel weight function, the channel weights are zero, with one column per
-    # channel even if the number of channels differs from the dimension
+
+def test_channel_weight_function_sets_invalid_prior_to_zero():
+    """with ``invalid_integrand="zero"``, invalid channel weights are replaced"""
+
+    def channel_weight_function(x, channels):
+        _, alphas = two_peaks_with_prior(x, channels)
+        alphas = torch.where(x[:, :1] < 0.5, torch.nan, alphas)
+        return torch.zeros_like(x[:, 0]), alphas
+
     integrand = Integrand(
-        lambda x, c: (x[:, 0], torch.full((len(x), 3), 1 / 3)),
+        two_peaks_with_prior,
         input_dim=2,
-        channel_count=3,
+        channel_count=2,
         has_channel_weight_prior=True,
+        channel_weight_function=channel_weight_function,
     )
-    vegas = VegasPreTraining(Integrator(integrand, dtype=torch.float64))
-    samples = vegas.sample(300, evaluate_integrand=False)
-    assert samples.alphas.shape == (300, 3)
-    assert (samples.func_vals == 0).all()
+    torch.manual_seed(0)
+    integrator = Integrator(integrand, dtype=torch.float64, invalid_integrand="zero")
+    samples = integrator.sample(1000, evaluate_integrand=False)
+    invalid = samples.x[:, 0] < 0.5
+    assert invalid.any() and not invalid.all()
+    assert (samples.alphas[invalid] == 0).all() and (
+        samples.weights[invalid] == 0
+    ).all()
+    assert torch.isfinite(samples.weights).all()
+    torch.testing.assert_close(
+        samples.alphas[~invalid].sum(dim=1), torch.ones(int((~invalid).sum())).double()
+    )

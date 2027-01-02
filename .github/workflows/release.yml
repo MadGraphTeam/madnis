@@ -6,6 +6,12 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+  pull_request:  # nothing is published, only checks that the wheels can be built
+    paths:
+    - .github/workflows/release.yml
+    - madnis/native/**
+    - pyproject.toml
+    - setup.py
 
 jobs:
   build:
@@ -13,9 +19,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.x"
     - name: Install pypa/build
@@ -24,13 +30,45 @@ jobs:
         pip install
         build
         --user
-    - name: Build a binary wheel and a source tarball
-      run: python3 -m build
+    - name: Build a source tarball and a wheel without C++ kernels
+      # pip only uses this wheel on platforms without a wheel from the next job
+      run: |
+        python3 -m build --sdist
+        MADNIS_NATIVE=0 python3 -m build --wheel
     - name: Store the distribution packages
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: python-package-distributions
         path: dist/
+
+  build-wheels:
+    name: Build wheels with C++ kernels on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Build and test wheels
+      uses: pypa/cibuildwheel@v4.4.0
+      env:
+        # the wheels do not depend on the python version
+        CIBW_BUILD: "cp311-*"
+        CIBW_SKIP: "*-musllinux_*"
+        CIBW_ARCHS: "native"
+        CIBW_TEST_REQUIRES: pytest
+        # Without the kernels, the tests would be skipped. The import mode is needed to test the
+        # wheel and not the source code in the project folder.
+        CIBW_TEST_COMMAND: >
+          python -c "from madnis.native import cpu_library; assert cpu_library()" &&
+          pytest --import-mode=importlib {project}/tests/test_native.py
+    - name: Store the distribution packages
+      uses: actions/upload-artifact@v7
+      with:
+        name: python-package-distributions-${{ matrix.os }}
+        path: wheelhouse/*.whl
 
   publish-to-pypi:
     name: >-
@@ -38,6 +76,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')  # only publish to PyPI on tag pushes
     needs:
     - build
+    - build-wheels
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -47,9 +86,10 @@ jobs:
 
     steps:
     - name: Download all the dists
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
-        name: python-package-distributions
+        pattern: python-package-distributions*
+        merge-multiple: true
         path: dist/
     - name: Publish to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
@@ -67,12 +107,13 @@ jobs:
 
     steps:
     - name: Download all the dists
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
-        name: python-package-distributions
+        pattern: python-package-distributions*
+        merge-multiple: true
         path: dist/
     - name: Sign the dists with Sigstore
-      uses: sigstore/gh-action-sigstore-python@v3.0.0
+      uses: sigstore/gh-action-sigstore-python@v3.5.0
       with:
         inputs: >-
           ./dist/*.tar.gz

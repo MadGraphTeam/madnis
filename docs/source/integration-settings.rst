@@ -87,6 +87,8 @@ scheduler has to be constructed. This can be done by defining a function that re
 with the optimizer as a parameter. For instance, the following code sets cosine annealing as the
 learning rate scheduling.
 
+.. skip: next
+
 .. code-block:: python
 
     from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -100,6 +102,8 @@ will be given in the :py:class:`TrainingStatus <madnis.integrator.TrainingStatus
 Similarly, we can also set the optimizer by passing a function that constructs the optimizer given
 the trainable parameters. For instance, to use the ``SGD`` optimizer instead of ``Adam``, we can use
 
+.. skip: next
+
 .. code-block:: python
 
     from torch.optim import SGD
@@ -107,6 +111,24 @@ the trainable parameters. For instance, to use the ``SGD`` optimizer instead of 
         ..., # other arguments
         optimizer = lambda params: SGD(params, lr=1e-3)
     )
+
+Batches with outlier gradients can destabilize the training. To limit their effect, the gradients
+can be clipped before every optimization step with the ``grad_clip_threshold`` argument, as done in
+MadGraph7. The gradients of all trained parameters are rescaled such that their global norm does not
+exceed ``grad_clip_threshold * sqrt(n)``, where ``n`` is the number of trained parameters. In other
+words, the root mean square of the gradient components is at most ``grad_clip_threshold``.
+MadGraph7 uses
+
+.. skip: next
+
+.. code-block:: python
+
+    integrator = Integrator(
+        ..., # other arguments
+        grad_clip_threshold = 0.003
+    )
+
+By default, the gradients are not clipped.
 
 VEGAS pre-training
 ------------------
@@ -117,8 +139,9 @@ faster than the training of a neural network using stochastic gradient descent. 
 our advantage in MadNIS by training a VEGAS grid first and then using it to initialize our
 normalizing flow, using the :py:class:`VegasPreTraining <madnis.integrator.VegasPreTraining>` class.
 It is constructed using an :py:class:`Integrator <madnis.integrator.Integrator>` instance and uses
-the same integrand, sample buffer and integration cache. It relies on the ``vegas`` package which is
-an optional dependency of MadNIS. The pre-training can be performed with the following code:
+the same integrand, sample buffer and integration cache. The VEGAS grids are implemented in torch
+and run on the device of the integrator. The grid adaptation follows the ``vegas`` package, which
+is not needed. The pre-training can be performed with the following code:
 
 .. code-block:: python
 
@@ -147,9 +170,18 @@ Dealing with zeros
 ------------------
 
 The MadNIS integrator has two parameters that control how it treats samples with an integrand value
-of zero. The parameter ``batch_size_threshold`` controls the minimum amount of samples with non-zero
-values per batch relative to the total batch size during the training. More samples are generated
-until the number is above this threshold. In addition, the parameter ``drop_zero_integrands``
+of zero. The parameter ``batch_size_threshold`` controls the minimum fraction of samples with
+non-zero integrand in every channel during the training. If the fraction of non-zero samples in a
+channel, estimated from the previous training steps, is below this threshold, more samples are
+drawn in that channel, such that on average ``batch_size_threshold`` times the requested number of
+samples have a non-zero integrand. Since the number of samples is fixed before sampling, the
+channel-wise integral estimates remain unbiased. To limit the cost of channels where almost all
+samples are cut away, at most ``max_oversampling`` (default 10) times the requested number of
+samples are generated in every channel. Note that the threshold is applied separately to every
+channel. In MadNIS 1.x, it was applied to the whole batch, and a full new batch was drawn for all
+channels until the threshold was reached.
+
+In addition, the parameter ``drop_zero_integrands``
 removes samples with zero-integrand value from the optimization. It is especially useful in
 situations where the integrand evaluation is more expensive for samples with non-zero weight.
 By default (``rescale_dropped_zeros=True``), the sampling probabilities of the kept samples are
@@ -167,10 +199,27 @@ Invalid integrand values
 MadNIS checks the values returned by the integrand and raises an exception if they cannot be
 integrated. This is the case for non-finite integrand values (nan or inf), for negative or
 non-finite prior channel weights, and if all prior channel weights vanish at a point with non-zero
-integrand. As in MadGraph7, the integration is aborted, because ignoring these points would bias
-the result. The error message contains an example of an affected point. Prior channel weights
-that are all zero are allowed at points where the integrand is zero, for example for points that
-fail the cuts.
+integrand. By default, the integration is aborted, because ignoring these points would bias the
+result. The error message contains an example of an affected point. Prior channel weights that are
+all zero are allowed at points where the integrand is zero, for example for points that fail the
+cuts.
+
+If a small number of invalid points is expected and their contribution is negligible, they can be
+set to zero instead, as MadGraph7 does for invalid reweighting factors,
+
+.. skip: next
+
+.. code-block:: python
+
+    integrator = Integrator(
+        ..., # other arguments
+        invalid_integrand = "zero"
+    )
+
+The number of invalid points is then reported in the ``invalid_count`` field of the
+:py:class:`TrainingStatus <madnis.integrator.TrainingStatus>` and in the
+:py:class:`TrainingStatistics <madnis.integrator.TrainingStatistics>`, see
+:doc:`first-steps`.
 
 Device and data type
 --------------------
@@ -178,7 +227,22 @@ Device and data type
 The device and data type used for training and sampling can be set using the ``device`` and
 ``dtype`` arguments of the :py:class:`Integrator <madnis.integrator.Integrator>` constructor.
 As the class inherits from ``torch.nn.Module``, the ``to`` function can be used alternatively
-to change the device or data type.
+to change the device or data type. For example, to train on a GPU,
+
+.. skip: next
+
+.. code-block:: python
+
+    integrator = Integrator(
+        ..., # other arguments
+        device = "cuda"
+    )
+
+There is no need to change the default device with ``torch.set_default_device``. The integrand
+is called with tensors on the device of the integrator and has to return tensors on the same
+device. Tensors created inside the integrand should therefore use the device of its input, for
+example ``torch.zeros(len(x), device=x.device)`` or ``x.new_zeros(len(x))``. This also holds for
+the VEGAS pre-training.
 
 
 Storing and loading trained models
@@ -190,6 +254,8 @@ The saved state includes all network parameters and the integration history, but
 training samples.
 
 .. code-block:: python
+
+    import torch
 
     # save integrator
     torch.save(integrator.state_dict(), "integrator.pth")

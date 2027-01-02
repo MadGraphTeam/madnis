@@ -137,3 +137,27 @@ def test_stratified_losses_default_sampling_probability(loss):
     channels = torch.arange(len(f)) % 2
     torch.testing.assert_close(loss(f, q), loss(f, q, q))
     torch.testing.assert_close(loss(f, q, None, channels), loss(f, q, q, channels))
+
+
+@pytest.mark.parametrize("multichannel", [False, True])
+@pytest.mark.parametrize("loss", ALL_LOSSES, ids=lambda loss: loss.__name__)
+def test_loss_independent_of_units(loss, multichannel):
+    """the square of these integrands cannot be represented in single precision"""
+    f, q = (t.float() for t in samples())
+    channels = torch.arange(len(f)) % 3 if multichannel else None
+    results = []
+    for scale in (1.0, 1e-30, 1e30):
+        q_test = q.square().requires_grad_()
+        value = loss(scale * f, q_test, q, channels)
+        value.backward()
+        results.append((value.detach(), q_test.grad))
+    for result in results[1:]:
+        torch.testing.assert_close(result, results[0], rtol=1e-4, atol=1e-7)
+
+
+def test_variance_channel_without_contribution():
+    f, q = samples()
+    channels = (torch.arange(len(f)) % 2).sort().values
+    expected = variance(f[channels == 1], q[channels == 1].square(), q[channels == 1])
+    f = torch.where(channels == 0, 0.0, f)
+    torch.testing.assert_close(variance(f, q.square(), q, channels), expected)

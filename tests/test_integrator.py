@@ -8,7 +8,13 @@ import signal
 import pytest
 import torch
 
-from madnis.integrator import ChannelGrouping, Integrand, Integrator, SampleBatch
+from madnis.integrator import (
+    ChannelGrouping,
+    Integrand,
+    Integrator,
+    SampleBatch,
+    VegasPreTraining,
+)
 from madnis.integrator.losses import (
     kl_divergence,
     kl_divergence_softclip,
@@ -231,6 +237,22 @@ def test_channel_grouping_sample_weights(grouping_mode):
     assert_weights_unbiased(samples.weights, TWO_PEAKS_INTEGRAL)
 
 
+@pytest.mark.parametrize("grouping_mode", ["none", "uniform"])
+def test_active_channels_mask_ungrouped(grouping_mode):
+    """the mask passed to the integrand always has one entry per channel"""
+    integrator = Integrator(grouped_integrand(), channel_grouping_mode=grouping_mode)
+    if grouping_mode == "none":
+        integrator.active_channels_mask[:] = torch.tensor([True, False, True, False])
+    else:
+        integrator.active_channels_mask[:] = torch.tensor([True, False])
+    assert integrator._active_channels_mask_ungrouped().tolist() == [
+        True,
+        False,
+        True,
+        False,
+    ]
+
+
 def test_channel_dropping():
     """a channel with a negligible contribution is dropped"""
 
@@ -298,12 +320,17 @@ def test_buffered_training(multichannel):
     # the buffer exceeds the minimum size after two online steps
     assert buffered[:6] == [False, False, True, True, False, True]
     assert buffered[3:] == ([True, False, True] * 9)
-    assert integrator.buffer.size == 5000
     if multichannel:
+        # the capacity is per channel, 11 online steps do not fill both channels
+        assert integrator.buffer.size == 11 * 512
+        assert (integrator.buffer.sizes < 5000).all()
         assert integrator.buffer.buffer5.shape == (
+            2,
             5000,
             1,
         )  # compressed channel weights
+    else:
+        assert integrator.buffer.size == 5000
     assert_compatible(*integrator.integrate(100000), TWO_PEAKS_INTEGRAL)
 
 
@@ -499,6 +526,14 @@ def test_sample_single_channel():
     assert (samples.channels == 1).all()
 
 
+def test_default_optimizer():
+    """Adam updates the parameters of the flow and the channel weight network"""
+    integrator = Integrator(peak, dims=2)
+    trained = [p for g in integrator.optimizer.param_groups for p in g["params"]]
+    assert isinstance(integrator.optimizer, torch.optim.Adam)
+    assert {id(p) for p in trained} == {id(p) for p in integrator.flow.parameters()}
+
+
 def test_custom_optimizer_and_device():
     torch.manual_seed(0)
     integrator = Integrator(
@@ -623,3 +658,137 @@ def test_invalid_discrete_options(discrete_dims):
 def test_invalid_grouping_mode():
     with pytest.raises(ValueError, match="grouping mode"):
         Integrator(grouped_integrand(), channel_grouping_mode="unknown")
+
+
+def test_buffered_batch_follows_channel_contributions(monkeypatch):
+    """buffered batches are split between the channels like the online batches"""
+    torch.manual_seed(0)
+    integrator = Integrator(
+        multichannel_integrand(),
+        batch_size=1000,
+        uniform_channel_ratio=0.2,
+        integration_history_length=5,
+        buffer_capacity=20000,
+        minimum_buffer_size=1000,
+        buffered_steps=1,
+        dtype=torch.float64,
+    )
+    integrator.train(20)
+
+    expected = integrator._get_channels(
+        integrator.batch_size,
+        integrator._get_channel_contributions(True, "variance"),
+        integrator.uniform_channel_ratio,
+    )
+    assert expected[0] != expected[1]
+    batches = []
+    optimization_step = integrator._optimization_step
+
+    def record(samples):
+        batches.append(samples)
+        return optimization_step(samples)
+
+    monkeypatch.setattr(integrator, "_optimization_step", record)
+    status = integrator.train_step()
+    assert status.buffered
+    torch.testing.assert_close(
+        torch.bincount(batches[0].channels, minlength=2), expected
+    )
+
+
+def test_buffered_batch_filled_up_from_other_channels():
+    """if a channel has too few buffered samples, the batch is filled from the others"""
+    torch.manual_seed(0)
+    integrator = Integrator(
+        multichannel_integrand(),
+        batch_size=1000,
+        buffer_capacity=2000,
+        dtype=torch.float64,
+    )
+    x = torch.rand((1300, 2), dtype=torch.float64)
+    func_vals, alphas = multichannel_integrand().function(x, None)[::2]
+    channels = (
+        torch.arange(1300) >= 1200
+    ).long()  # 1200 in channel 0, 100 in channel 1
+    integrator._store_samples(
+        SampleBatch(x, None, torch.ones(1300), func_vals, channels, alphas)
+    )
+    # uniform channel weights request 500 per channel
+    counts = integrator._buffered_counts()
+    assert counts.tolist() == [900, 100]
+    batch = SampleBatch(*integrator.buffer.sample(counts))
+    assert len(batch.x) == 1000
+    # fewer buffered samples than the batch size: all samples are used
+    integrator.buffer.clear(torch.tensor([True, False]))
+    assert integrator._buffered_counts().tolist() == [0, 100]
+
+
+def test_sample_batch_cat_adds_zero_counts():
+    batches = [
+        SampleBatch(torch.rand((n, 2)), None, torch.ones(n), torch.ones(n), None)
+        for n in (3, 4)
+    ]
+    batches[0].zero_counts = torch.tensor([1, 2])
+    batches[1].zero_counts = torch.tensor([3, 4])
+    cat = SampleBatch.cat(batches)
+    assert len(cat.x) == 7
+    assert cat.zero_counts.tolist() == [4, 6]
+
+
+def test_sample_batch_does_not_copy():
+    x, q, f = torch.rand(10, 2), torch.rand(10), torch.rand(10)
+    batch = SampleBatch(x, None, q, f, None)
+    assert next(iter(batch)) is x
+    assert batch.map(lambda t: t).func_vals is f
+    # the result does not share its memory with the integrand
+    assert SampleBatch.cat([batch]).x is not x
+    double = SampleBatch.cat([batch, batch])
+    assert torch.equal(double.x, torch.cat((x, x)))
+    assert double.y is None
+
+
+@pytest.mark.parametrize("loss", [None, stratified_variance, variance])
+@pytest.mark.parametrize("channels", [None, 3])
+def test_independent_of_units(channels, loss):
+    """Cross sections in natural units can be very small"""
+    results = []
+    for scale in (1.0, 1e-30, 1e30):
+        torch.manual_seed(0)
+        integrator = Integrator(
+            Integrand(
+                lambda x, c=None: scale * two_peaks(x), 2, channel_count=channels
+            ),
+            loss=loss,
+            buffer_capacity=1000,
+            buffered_steps=1,
+            dtype=torch.float32,
+        )
+        for _ in range(10):
+            status = integrator.train_step()
+        assert integrator.integration_history.buffer1.dtype == torch.float64
+        vegas = VegasPreTraining(integrator)
+        vegas.train([500, 500])
+        metrics = integrator.integration_metrics(1000)
+        numbers = [*integrator.integral(), *integrator.integrate(1000)]
+        numbers += [*vegas.integrate(1000), metrics.integral, metrics.error]
+        numbers = [number / scale for number in numbers]
+        numbers += [status.loss, metrics.rel_error, metrics.rel_stddev_opt]
+        results.append(numbers)
+    assert min(results[0]) > 1e-4
+    assert results[1] == pytest.approx(results[0], rel=1e-3)
+    assert results[2] == pytest.approx(results[0], rel=1e-3)
+
+
+@pytest.mark.parametrize("channels", [None, 3])
+def test_zero_integrand(channels):
+    integrator = Integrator(
+        Integrand(lambda x, c=None: 0 * x[:, 0], 2, channel_count=channels)
+    )
+    weights = [param.clone() for param in integrator.parameters()]
+    with pytest.warns(UserWarning, match="nan batch"):
+        status = integrator.train_step()
+    assert math.isnan(status.loss)
+    assert status.integration.integral == 0.0
+    assert status.integration.rel_error == 0.0
+    for before, after in zip(weights, integrator.parameters()):
+        assert torch.equal(before, after)
