@@ -55,7 +55,7 @@ endif()
 
 option(MADNIS_EXAMPLES "Build the examples" ${madnis_top_level})
 if(MADNIS_EXAMPLES)
-    foreach(name train example)
+    foreach(name train sample)
         add_executable(${name}_cpp examples/${name}.cpp)
         target_link_libraries(${name}_cpp PRIVATE madnis)
         if(CMAKE_Fortran_COMPILER)

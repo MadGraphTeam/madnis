@@ -1,4 +1,4 @@
-// Trains a flow with three channels, integrates the function and saves the flow.
+// Trains a flow with three channels and saves it.
 // usage: cargo run --release --example train FILE
 use madnis::Trainer;
 
@@ -25,13 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("step {step}, loss {loss:.6}");
         }
     }
-    trainer.save(path)?;
-
-    // the integral is the mean of the values
-    let seed = 1; // another one for every call
-    let (x, channel, weight) = trainer.sampler()?.generate(1_000_000, seed)?;
-    let value: Vec<f64> = x.chunks(DIMS).zip(&weight).map(|(x, weight)| weight * function(x)).collect();
-    let (integral, error) = madnis::integral(&value, Some(&channel))?;
+    let (integral, error) = trainer.integral()?; // estimate from the last steps
     println!("integral {integral:.8} +- {error:.8}");
+    trainer.save(path)?;
     Ok(())
 }

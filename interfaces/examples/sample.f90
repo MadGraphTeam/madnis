@@ -1,5 +1,5 @@
-! Integrates a function with a flow from a file. usage: example_fortran FILE
-program example
+! Integrates a function with a flow from a file. usage: ./sample FILE
+program sample
    use madnis
    implicit none
    integer, parameter :: dp = kind(1d0), n = 1000000

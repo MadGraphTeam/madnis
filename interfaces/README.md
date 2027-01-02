@@ -1,22 +1,24 @@
 # MadNIS in C++, Fortran and Rust
 
-With these interfaces, MadNIS flows can be trained in C, C++, Fortran and Rust, for functions in the same
-program. They also sample from trained flows. They need neither Python nor PyTorch. Flows that were trained in
-Python and saved with `integrator.export("flow.madnis")` or `flow.export("flow.madnis")` can be used as well.
+There are two independent parts, which need neither Python nor PyTorch:
 
-| language | interface | examples |
-|---|---|---|
-| C and C++ | `madnis/native/madnis.h` | `examples/train.cpp`, `examples/example.cpp` |
-| Fortran | `fortran/madnis.f90` | `examples/train.f90`, `examples/example.f90` |
-| Rust | `rust` | `rust/examples/train.rs`, `rust/examples/example.rs` |
-| Python, only with numpy | `madnis.trainer.Trainer`, `madnis.sampler.Sampler` | `examples/train.py`, `examples/example.py` |
+- **Sampling**: load a trained flow from a file, and generate points and their weights. The flow can be trained
+  in PyTorch and saved with `integrator.export("flow.madnis")`.
+- **Training**: train the flow for a function in the same program, and save it.
+
+| language | interface | sampling | training |
+|---|---|---|---|
+| C and C++ | `madnis/native/madnis.h` | `examples/sample.cpp` | `examples/train.cpp` |
+| Fortran | `fortran/madnis.f90` | `examples/sample.f90` | `examples/train.f90` |
+| Rust | `rust` | `rust/examples/sample.rs` | `rust/examples/train.rs` |
+| Python, only with numpy | `madnis.sampler.Sampler`, `madnis.trainer.Trainer` | `examples/sample.py` | `examples/train.py` |
 
 Build the library and the examples for C++ and Fortran:
 
 ```sh
 cmake -S interfaces -B build && cmake --build build
-build/train_cpp flow.madnis      # or build/train_fortran
-build/example_cpp flow.madnis    # or build/example_fortran
+build/train_cpp flow.madnis     # or build/train_fortran, or python interfaces/examples/train_torch.py
+build/sample_cpp flow.madnis    # or build/sample_fortran
 ```
 
 For Rust, add `madnis = { git = "https://github.com/MadGraphTeam/madnis" }` to the dependencies in

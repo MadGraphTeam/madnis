@@ -488,7 +488,7 @@ def test_python_example(tmp_path):
     check_training(
         path, sys.executable, str(INTERFACES / "examples" / "train.py"), path
     )
-    check_example(sys.executable, str(INTERFACES / "examples" / "example.py"), path)
+    check_example(sys.executable, str(INTERFACES / "examples" / "sample.py"), path)
 
 
 @pytest.mark.skipif(shutil.which("cmake") is None, reason="needs cmake")

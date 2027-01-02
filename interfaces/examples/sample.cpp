@@ -1,4 +1,4 @@
-// Integrates a function with a flow from a file. usage: example_cpp FILE
+// Integrates a function with a flow from a file. usage: ./sample FILE
 #include <cmath>
 #include <cstdio>
 #include <vector>

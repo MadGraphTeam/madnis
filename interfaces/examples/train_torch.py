@@ -1,4 +1,4 @@
-"""Trains the same flow with PyTorch. usage: python train_torch.py FILE"""
+"""Trains a flow with three channels with PyTorch, and saves it. usage: python train_torch.py FILE"""
 
 import sys
 

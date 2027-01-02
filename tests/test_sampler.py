@@ -306,7 +306,7 @@ def trained_flow(tmp_path_factory):
 
 def test_python_example(trained_flow):
     check_example(
-        sys.executable, str(INTERFACES / "examples" / "example.py"), trained_flow
+        sys.executable, str(INTERFACES / "examples" / "sample.py"), trained_flow
     )
 
 
@@ -314,14 +314,14 @@ def test_python_example(trained_flow):
 def test_cpp_and_fortran_examples(trained_flow, tmp_path):
     subprocess.run(["cmake", "-S", str(INTERFACES), "-B", str(tmp_path)], check=True)
     subprocess.run(["cmake", "--build", str(tmp_path)], check=True)
-    check_example(str(tmp_path / "example_cpp"), trained_flow)
-    if (tmp_path / "example_fortran").exists():
-        check_example(str(tmp_path / "example_fortran"), trained_flow)
+    check_example(str(tmp_path / "sample_cpp"), trained_flow)
+    if (tmp_path / "sample_fortran").exists():
+        check_example(str(tmp_path / "sample_fortran"), trained_flow)
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs Rust")
 def test_rust_example(trained_flow, tmp_path):
-    command = ["cargo", "run", "--release", "--example", "example", "--target-dir"]
+    command = ["cargo", "run", "--release", "--example", "sample", "--target-dir"]
     manifest = str(INTERFACES / "rust" / "Cargo.toml")
     command += [str(tmp_path), "--manifest-path", manifest, trained_flow]
     check_example(*command)

@@ -1,5 +1,5 @@
 """
-Trains a flow with three channels without PyTorch, integrates the function and saves the flow.
+Trains a flow with three channels without PyTorch, and saves it.
 usage: python train.py FILE
 """
 
@@ -7,7 +7,6 @@ import sys
 
 import numpy as np
 
-from madnis.sampler import integral
 from madnis.trainer import Trainer
 
 
@@ -24,9 +23,6 @@ for step in range(300):
     loss = trainer.train(function(x))
     if step % 50 == 0:
         print(f"step {step}, loss {loss:.6f}")
+integral, error = trainer.integral()  # estimate from the last steps
+print(f"integral {integral:.8f} +- {error:.8f}")
 trainer.save(sys.argv[1])
-
-# the integral is the mean of weight * f
-x, channel, weight = trainer.sampler().generate(1_000_000, seed=1)
-result, error = integral(weight * function(x), channel)
-print(f"integral {result:.8f} +- {error:.8f}")

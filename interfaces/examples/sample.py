@@ -1,4 +1,4 @@
-"""Integrates a function with a flow from a file, without PyTorch. usage: python example.py FILE"""
+"""Integrates a function with a flow from a file, without PyTorch. usage: python sample.py FILE"""
 
 import sys
 

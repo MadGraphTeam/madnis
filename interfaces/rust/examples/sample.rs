@@ -1,4 +1,4 @@
-// Integrates a function with a flow from a file. usage: cargo run --release --example example FILE
+// Integrates a function with a flow from a file. usage: cargo run --release --example sample FILE
 use madnis::Sampler;
 
 fn function(x: &[f64]) -> f64 {

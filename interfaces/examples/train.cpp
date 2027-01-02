@@ -1,4 +1,4 @@
-// Trains a flow with three channels, integrates the function and saves the flow. usage: train_cpp FILE
+// Trains a flow with three channels and saves it. usage: ./train FILE
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -15,7 +15,7 @@ int main(int, char** argv) {
     const int dims = 4, channels = 3;
     madnis::Trainer trainer(dims, channels, "threads=2");
 
-    int64_t n = 1024;
+    const int64_t n = 1024;
     std::vector<double> x(n * dims), f(n);
     for (int step = 0; step < 300; ++step) {
         trainer.sample(n, x.data());
@@ -27,17 +27,7 @@ int main(int, char** argv) {
         const double loss = trainer.train(n, f.data());
         if (step % 50 == 0) std::printf("step %d, loss %f\n", step, loss);
     }
-    trainer.save(argv[1]);
-
-    // the integral is the mean of the values
-    n = 1000000;
-    const madnis::Sampler sampler = trainer.sampler();
-    std::vector<double> weight(n), value(n);
-    std::vector<int64_t> channel(n);
-    x.resize(n * dims);
-    const uint64_t seed = 1; // another one for every call
-    sampler.generate(n, seed, x.data(), channel.data(), weight.data());
-    for (int64_t i = 0; i < n; ++i) value[i] = weight[i] * function(&x[i * dims]);
-    const auto result = madnis::integral(n, channel.data(), value.data());
+    const auto result = trainer.integral(); // estimate from the last steps
     std::printf("integral %.8f +- %.8f\n", result.first, result.second);
+    trainer.save(argv[1]);
 }

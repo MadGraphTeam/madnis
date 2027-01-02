@@ -42,8 +42,8 @@ pip install --editable .
 
 ## C++, Fortran and Rust
 
-MadNIS can also be used in programs written in C, C++, Fortran and Rust, for the training and the sampling, without
-Python. See [the documentation](https://madnis.madgraph.org) for complete programs, or the folder
+Flows that were trained in Python can be used in programs written in C, C++, Fortran and Rust, without Python. The
+training is also possible in these programs. See [the documentation](https://madnis.madgraph.org) for complete programs, or the folder
 [interfaces](interfaces/README.md).
 
 ## Citation
