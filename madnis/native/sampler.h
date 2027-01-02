@@ -2,6 +2,8 @@
 // included at the end of kernels.cpp.
 
 #include <fstream>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -435,6 +437,112 @@ void channel_weights(const madnis::Model& model, int64_t n, const T* y, const T*
     });
 }
 
+using Random = std::mt19937_64;
+// uniform random number between 0 and 1, which are never returned
+template <class T> INLINE T uniform(Random& random) {
+    constexpr int bits = std::numeric_limits<T>::digits - 1;
+    return (T(random() >> (64 - bits)) + T(0.5)) / T(uint64_t(1) << bits);
+}
+
+// Number of points for every channel, proportional to its probability. Without points in one of the channels
+// the integral would be wrong, so all of them get at least one, and two if possible, for the error
+inline std::vector<int64_t> channel_counts(const madnis_sampler& s, int64_t n) {
+    std::vector<int> free;
+    for (int c = 0; c < s.channels; ++c)
+        if (s.weight_layers == 0 || s.active[c] > 0) free.push_back(c);
+    const int64_t used = int64_t(free.size());
+    if (used == 0) throw std::runtime_error("The flow has no channels that are used");
+    if (n < used) throw std::runtime_error("At least one point per channel is needed, so " + std::to_string(used));
+    const int64_t minimum = std::min<int64_t>(n / used, 2);
+    std::vector<int64_t> counts(s.channels, 0);
+    int64_t left = n;
+    double sum = 0;
+    for (bool changed = true; changed;) {
+        sum = 0;
+        for (int c : free) sum += s.channel_probs[c];
+        const auto low = [&](int c) { return s.channel_probs[c] * double(left) < double(minimum) * sum || sum == 0; };
+        const auto middle = std::stable_partition(free.begin(), free.end(), [&](int c) { return !low(c); });
+        // without probabilities, all channels are treated in the same way
+        changed = middle != free.end() && sum > 0;
+        if (!changed) break;
+        for (auto c = middle; c != free.end(); ++c) counts[*c] = minimum;
+        left -= minimum * (free.end() - middle);
+        free.erase(middle, free.end());
+    }
+    double cumulative = 0;
+    int64_t before = 0;
+    for (std::size_t i = 0; i < free.size(); ++i) {
+        cumulative += sum > 0 ? s.channel_probs[free[i]] / sum : 1.0 / double(free.size());
+        const int64_t total = i + 1 == free.size() ? left : std::min(left, int64_t(cumulative * double(left)));
+        counts[free[i]] = total - before;
+        before = total;
+    }
+    return counts;
+}
+
+// The flow is evaluated in single precision, which is two times faster. The effect of the rounding is much
+// smaller than the error of the integral
+void generate(const madnis_sampler& s, int64_t n, uint64_t seed, double* x, int64_t* channel, double* weight) {
+    const int dims = s.flow.dims;
+    if (s.flow.dims_c > 0) throw std::runtime_error("The flow has a condition, use sample instead");
+    if (s.weight_layers > 0 && s.weight_units[0] != dims)
+        throw std::runtime_error("The input of the channel weights is not x, use sample and channel_weights instead");
+    const std::vector<int64_t> counts = channel_counts(s, n);
+    std::vector<int64_t> channels;
+    channels.reserve(n);
+    for (int c = 0; c < s.channels; ++c) channels.insert(channels.end(), counts[c], c);
+
+    std::vector<float> r(std::size_t(n) * dims), points(r.size()), prob(n);
+    Random random(seed ^ 0x9e3779b97f4a7c15); // other numbers than in a training with the same seed
+    for (float& value : r) value = uniform<float>(random);
+    evaluate<float>(s, n, r.data(), channels.data(), nullptr, true, points.data(), prob.data());
+    // rounding can give one, where many functions are singular
+    const float last = std::nextafter(1.0f, 0.0f);
+    for (std::size_t i = 0; i < points.size(); ++i) x[i] = points[i] = std::min(points[i], last);
+
+    std::vector<float> alpha(n, 1.0f / float(s.channels));
+    if (s.weight_layers > 0) {
+        const WeightNetwork<float> network(s);
+        parallel(s.flow.threads, (n + CHUNK - 1) / CHUNK, nullptr, [&](int64_t i) {
+            const int64_t begin = i * CHUNK;
+            const int m = int(std::min<int64_t>(CHUNK, n - begin));
+            const auto b = network.forward(m, &points[begin * dims], nullptr);
+            const float* all = b.h[s.weight_layers];
+            for (int k = 0; k < m; ++k) alpha[begin + k] = all[channels[begin + k] * network.STRIDE + k];
+        });
+    }
+    for (int64_t i = 0; i < n; ++i)
+        weight[i] = double(alpha[i]) / prob[i] * double(n) / double(counts[channels[i]]);
+    if (channel) std::copy(channels.begin(), channels.end(), channel);
+}
+
+// integral as the sum of the integrals of all channels, which have a fixed number of points
+inline void integral(int64_t n, const int64_t* channel, const double* value, double* result, double* error) {
+    if (n < 1) throw std::runtime_error("The number of points must be positive");
+    struct Sum {
+        double count = 0, mean = 0, squares = 0;
+    };
+    std::vector<Sum> sums(1);
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t c = channel ? channel[i] : 0;
+        if (c < 0) throw std::runtime_error("There is no channel " + std::to_string(c));
+        if (c >= int64_t(sums.size())) sums.resize(c + 1);
+        Sum& sum = sums[c];
+        sum.count += 1;
+        const double difference = value[i] - sum.mean;
+        sum.mean += difference / sum.count;
+        sum.squares += difference * (value[i] - sum.mean);
+    }
+    double total = 0, variance = 0;
+    for (const Sum& sum : sums) {
+        total += sum.count * sum.mean;
+        // the error is not known for a single point, which gives NaN
+        if (sum.count > 0) variance += sum.squares * sum.count / (sum.count - 1);
+    }
+    *result = total / double(n);
+    *error = std::sqrt(variance) / double(n);
+}
+
 } // namespace
 
 extern "C" {
@@ -467,6 +575,15 @@ int madnis_select_channels(const madnis_sampler* sampler, int64_t n, const doubl
             channel[i] = found - sums.begin();
         }
     });
+}
+
+int madnis_generate(
+    const madnis_sampler* sampler, int64_t n, uint64_t seed, double* x, int64_t* channel, double* weight
+) {
+    return guard([&] { generate(*sampler, n, seed, x, channel, weight); });
+}
+int madnis_integral(int64_t n, const int64_t* channel, const double* value, double* result, double* error) {
+    return guard([&] { integral(n, channel, value, result, error); });
 }
 
 #define MADNIS_SAMPLER(T, SUFFIX)                                                                                      \

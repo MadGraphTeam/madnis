@@ -1,7 +1,8 @@
 MadNIS documentation
 ====================
 
-MadNIS is a Python library for neural importance sampling based on PyTorch.
+MadNIS is a Python library for neural importance sampling based on PyTorch. It can also be used in programs
+written in C, C++, Fortran and Rust, without Python.
 
 You can find instructions on how to install and use MadNIS on the following pages:
 
@@ -10,12 +11,16 @@ You can find instructions on how to install and use MadNIS on the following page
 * :doc:`multi-channel`
 * :doc:`integration-settings`
 * :doc:`flows`
+* :doc:`other-languages`, to train and use flows in programs without Python
+* :doc:`trainer` and :doc:`sampler`, with all options and functions for this
 
 The following pages contain a detailed reference of all the classes and methods in the madnis
 package:
 
 * :doc:`madnis.integrator`
 * :doc:`madnis.nn`
+* :doc:`madnis.trainer`
+* :doc:`madnis.sampler`
 
 Citation
 --------
@@ -48,8 +53,9 @@ If you use this code or parts of it, please cite:
    multi-channel
    integration-settings
    flows
-   sampler
+   other-languages
    trainer
+   sampler
 
 .. toctree::
    :maxdepth: 1
@@ -58,3 +64,5 @@ If you use this code or parts of it, please cite:
 
    madnis.integrator
    madnis.nn
+   madnis.trainer
+   madnis.sampler

@@ -1,51 +1,13 @@
-Training without Python
-=======================
+Trainer
+=======
 
-If the function is written in C, C++, Fortran or Rust, the flow can also be trained in the same program. The
-program asks for points, evaluates the function in its own way, and returns the values. The training step is
-the same as in the ``Integrator`` class. This needs neither Python nor PyTorch, and no interface between the
-function and Python. See :doc:`sampler` to build the library and to use the trained flow.
+The trainer trains flows without PyTorch, in C, C++, Fortran, Rust, or in Python with numpy only. The training
+step is the same as in the ``Integrator`` class. This page describes its options and functions. See
+:doc:`other-languages` to build the library and for complete programs.
 
-.. code-block:: fortran
-
-   use madnis
-   type(madnis_trainer) :: trainer
-   double precision :: x(4, 1000), f(1000)
-   integer :: channel(1000), step
-
-   call trainer%create(dims=4, channels=3, options="units=64 threads=8")
-   do step = 1, 1000
-      call trainer%sample(x, channel)
-      ! compute f for all points
-      call trainer%train(f)
-   end do
-   call trainer%save("flow.madnis")
-
-.. code-block:: cpp
-
-   #include "madnis.h"
-
-   madnis::Trainer trainer(4, 3, "units=64 threads=8");
-   std::vector<double> x(1000 * 4), f(1000);
-   std::vector<int64_t> channel(1000);
-   for (int step = 0; step < 1000; ++step) {
-       trainer.sample(1000, x.data(), channel.data());
-       // compute f for all points
-       trainer.train(1000, f.data());
-   }
-   trainer.save("flow.madnis");
-
-.. code-block:: rust
-
-   let mut trainer = madnis::Trainer::new(4, 3, "units=64 threads=8")?;
-   for _ in 0..1000 {
-       let (x, channel) = trainer.sample(1000)?;
-       let f: Vec<f64> = x.chunks(4).map(function).collect();
-       trainer.train(&f, None, None)?;
-   }
-   trainer.save("flow.madnis")?;
-
-In Python, this is useful for functions that are not written in PyTorch. Only numpy is needed:
+The program asks for points, evaluates the function in its own way, and returns the values. The examples on this
+page are in Python, but the functions have the same names in all languages (only ``sampler`` is called
+``get_sampler`` in Fortran):
 
 .. code-block:: python
 
@@ -62,10 +24,17 @@ In Python, this is useful for functions that are not written in PyTorch. Only nu
     print(trainer.integral())
     trainer.save("flow.madnis")
 
-Instead of using a file, ``trainer.sampler()`` returns a sampler with the current flow.
+``integral`` is an estimate from the last training steps, to follow the training. For the final result, generate
+new points with the trained flow:
 
-``integral`` is an estimate from the last training steps, to follow the training. For the final result, sample
-new points with the trained flow, see :doc:`sampler`.
+.. code-block:: python
+
+    from madnis.sampler import integral
+
+    x, channel, weight = trainer.sampler().generate(100000)
+    print(integral(weight * function(x), channel))
+
+See :doc:`sampler` for more about this.
 
 Function
 --------
@@ -177,6 +146,8 @@ state of the optimizer.
 
 The ``Integrator`` class has more features, for example GPUs, discrete dimensions and channel dropping. A flow
 that was trained there and saved with ``export`` can be used as well.
+
+.. _gpu-functions:
 
 Functions on GPUs
 -----------------

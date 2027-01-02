@@ -24,6 +24,12 @@ extern "C" {
     fn madnis_condition_dims(sampler: *const Raw) -> c_int;
     fn madnis_channels(sampler: *const Raw) -> c_int;
     fn madnis_weight_dims(sampler: *const Raw) -> c_int;
+    fn madnis_generate(
+        sampler: *const Raw, n: i64, seed: u64, x: *mut f64, channel: *mut i64, weight: *mut f64,
+    ) -> c_int;
+    fn madnis_integral(
+        n: i64, channel: *const i64, value: *const f64, integral: *mut f64, error: *mut f64,
+    ) -> c_int;
     fn madnis_channel_probs(sampler: *const Raw, probs: *mut f64);
     fn madnis_select_channels(sampler: *const Raw, n: i64, r: *const f64, channel: *mut i64) -> c_int;
 
@@ -144,6 +150,18 @@ macro_rules! real {
 real!(f64, madnis_sample, madnis_prob, madnis_channel_weights);
 real!(f32, madnis_sample_f32, madnis_prob_f32, madnis_channel_weights_f32);
 
+/// Integral and its error for the points from `Sampler::generate`, where `value` is the weight multiplied by
+/// the function. Without the channels, the error is too large for a flow with several channels
+pub fn integral(value: &[f64], channel: Option<&[i64]>) -> Result<(f64, f64), Error> {
+    if let Some(channel) = channel {
+        check_size("channel", channel.len(), value.len())?;
+    }
+    let (mut integral, mut error) = (0.0, 0.0);
+    let channel = channel.map_or(null(), |v| v.as_ptr());
+    check(unsafe { madnis_integral(value.len() as i64, channel, value.as_ptr(), &mut integral, &mut error) })?;
+    Ok((integral, error))
+}
+
 /// Trained flow
 pub struct Sampler {
     raw: NonNull<Raw>,
@@ -191,6 +209,18 @@ impl Sampler {
     /// Input dimension of the channel weight network, or 0
     pub fn weight_dims(&self) -> usize {
         unsafe { madnis_weight_dims(self.raw.as_ptr()) as usize }
+    }
+
+    /// Generates `n` points, and returns the points, with `n * dims` elements, their channels and their
+    /// weights. The integral of `f` is the mean of `weight * f(x)`. The points are sorted by channel, so always
+    /// use all of them. The same seed gives the same points
+    pub fn generate(&self, n: usize, seed: u64) -> Result<(Vec<f64>, Vec<i64>, Vec<f64>), Error> {
+        let (mut x, mut channel, mut weight) = (vec![0.0; n * self.dims()], vec![0; n], vec![0.0; n]);
+        let raw = self.raw.as_ptr();
+        check(unsafe {
+            madnis_generate(raw, n as i64, seed, x.as_mut_ptr(), channel.as_mut_ptr(), weight.as_mut_ptr())
+        })?;
+        Ok((x, channel, weight))
     }
 
     /// Probabilities to select the channels

@@ -3,6 +3,12 @@
 # In another CMake project, use add_subdirectory or FetchContent, and link to madnis::madnis for C and
 # C++, or madnis::fortran.
 cmake_minimum_required(VERSION 3.16)
+# PROJECT_IS_TOP_LEVEL needs version 3.21
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(madnis_top_level ON)
+else()
+    set(madnis_top_level OFF)
+endif()
 project(madnis LANGUAGES CXX)
 
 option(BUILD_SHARED_LIBS "Build a shared library" ON)
@@ -26,7 +32,7 @@ endif()
 target_include_directories(madnis PUBLIC
     $<BUILD_INTERFACE:${source}> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(madnis PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-set_target_properties(madnis PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(madnis PROPERTIES POSITION_INDEPENDENT_CODE ON INSTALL_NAME_DIR "@rpath")
 install(TARGETS madnis)
 install(FILES ${source}/madnis.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
@@ -41,11 +47,13 @@ if(CMAKE_Fortran_COMPILER)
     target_include_directories(madnis_fortran PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/modules> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
     target_link_libraries(madnis_fortran PUBLIC madnis)
+    # finds the other library in the same folder after the installation
+    set_target_properties(madnis_fortran PROPERTIES INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path,$ORIGIN>")
     install(TARGETS madnis_fortran)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/modules/madnis.mod DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()
 
-option(MADNIS_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
+option(MADNIS_EXAMPLES "Build the examples" ${madnis_top_level})
 if(MADNIS_EXAMPLES)
     foreach(name train example)
         add_executable(${name}_cpp examples/${name}.cpp)

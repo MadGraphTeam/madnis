@@ -9,9 +9,11 @@ The flow of a sampler comes from a trainer, or from a file that was written by a
 Integrator.export or Flow.export in python. Except for madnis_set_threads, a sampler is never changed, so
 that it can be used by several threads at the same time.
 
-For one channel, the integral of f is the mean of f(x) / prob. For several channels i with the channel
-weights alpha_i(x), it is the mean of alpha_i(x) f(x) / (prob * P_i), where P_i is the probability to
-select the channel, see madnis_channel_probs.
+The simplest way to compute an integral is madnis_generate. To use own random numbers, conditions or
+channel-dependent mappings, use madnis_sample and madnis_channel_weights. For one channel, the integral of f
+is then the mean of f(x) / prob. For several channels i with the channel weights alpha_i(x), it is the mean
+of alpha_i(x) f(x) / (prob * P_i), where P_i is the probability to select the channel, see
+madnis_channel_probs.
 */
 #ifndef MADNIS_H
 #define MADNIS_H
@@ -41,6 +43,20 @@ MADNIS_API int madnis_dims(const madnis_sampler* sampler);       /* dimension of
 MADNIS_API int madnis_condition_dims(const madnis_sampler* sampler); /* dimension of the condition c, or 0 */
 MADNIS_API int madnis_channels(const madnis_sampler* sampler);   /* number of channels */
 MADNIS_API int madnis_weight_dims(const madnis_sampler* sampler); /* input dimension of the channel weights, or 0 */
+
+/*
+Generates n points together with their weights, such that the integral of f is the mean of weight * f(x). The
+number of points of every channel is proportional to its probability, and the points are sorted by channel, so
+always use all of them. The same seed gives the same points.
+  x        shape (n, dims)
+  channel  channel of every point, shape (n), or NULL if it is not needed
+  weight   shape (n)
+*/
+MADNIS_API int madnis_generate(const madnis_sampler* sampler, int64_t n, uint64_t seed, double* x, int64_t* channel,
+                               double* weight);
+/* Integral and its error for the points from madnis_generate, where value = weight * f(x). Without the channels
+   (NULL), the error is too large for a flow with several channels */
+MADNIS_API int madnis_integral(int64_t n, const int64_t* channel, const double* value, double* integral, double* error);
 
 /* probabilities to select the channels, from the variances during the training, shape (channels) */
 MADNIS_API void madnis_channel_probs(const madnis_sampler* sampler, double* probs);
@@ -119,7 +135,7 @@ MADNIS_API void madnis_trainer_set_learning_rate(madnis_trainer* trainer, double
 /*
 Samples the points for the next training step, with the same number of points in every channel.
   x        shape (n, dims)
-  channel  channel of every point, shape (n), or NULL if there is only one channel
+  channel  channel of every point, shape (n), or NULL if it is not needed, because f does not depend on it
 */
 MADNIS_API int madnis_trainer_sample(madnis_trainer* trainer, int64_t n, double* x, int64_t* channel);
 /*
@@ -163,6 +179,13 @@ inline void check(int error) {
     if (error) throw std::runtime_error(madnis_error());
 }
 
+/* integral and its error for the points from Sampler::generate, where value = weight * f(x) */
+inline std::pair<double, double> integral(int64_t n, const int64_t* channel, const double* value) {
+    std::pair<double, double> result;
+    check(madnis_integral(n, channel, value, &result.first, &result.second));
+    return result;
+}
+
 /* The same for C++. Errors are exceptions, and the sampler is freed automatically */
 class Sampler {
 public:
@@ -179,6 +202,10 @@ public:
     int channels() const { return madnis_channels(get()); }
     int weight_dims() const { return madnis_weight_dims(get()); }
 
+    /* points with weights, such that the integral of f is the mean of weight * f(x) */
+    void generate(int64_t n, uint64_t seed, double* x, int64_t* channel, double* weight) const {
+        check(madnis_generate(get(), n, seed, x, channel, weight));
+    }
     std::vector<double> channel_probs() const {
         std::vector<double> probs(channels());
         madnis_channel_probs(get(), probs.data());

@@ -71,6 +71,35 @@ class Library:
             raise RuntimeError(self._library.madnis_error().decode())
 
 
+def integral(
+    value: np.ndarray, channel: np.ndarray | None = None
+) -> tuple[float, float]:
+    """
+    Computes an integral from the points of ``Sampler.generate``.
+
+    Args:
+        value: function multiplied by the weights of the points, shape (n, )
+        channel: channels of the points, shape (n, ). Without them, the error is too large for a flow
+            with several channels
+    Returns:
+        tuple with the integral and its error
+    """
+    library = Library()
+    value = as_array("value", value, np.float64, (len(value),))
+    channel = as_array("channel", channel, np.int64, (len(value),))
+    result, error = ctypes.c_double(), ctypes.c_double()
+    library._check(
+        library._library.madnis_integral(
+            ctypes.c_int64(len(value)),
+            pointer(channel),
+            pointer(value),
+            ctypes.byref(result),
+            ctypes.byref(error),
+        )
+    )
+    return result.value, error.value
+
+
 class Sampler(Library):
     """
     Samples from a trained flow that was saved with ``Integrator.export``, ``Flow.export`` or
@@ -118,6 +147,43 @@ class Sampler(Library):
         outputs, prob = np.empty((n, self.dims), dtype), np.empty(n, dtype)
         self._call(name, dtype, n, inputs, channel, c, outputs, prob)
         return outputs, prob
+
+    def generate(
+        self, n: int, seed: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Generates points together with their weights, such that the integral of a function ``f`` is the
+        mean of ``weight * f(x)``. The number of points of every channel is proportional to its
+        probability, and the points are sorted by channel, so always use all of them.
+
+        To use own random numbers, conditions or channel-dependent mappings, use ``sample`` and
+        ``channel_weights`` instead.
+
+        Args:
+            n: number of points
+            seed: seed for the random numbers. If None, the points are different for every call
+        Returns:
+            tuple with the points, shape (n, dims), their channels, shape (n, ), and their weights,
+            shape (n, )
+        """
+        if seed is None:
+            seed = int.from_bytes(os.urandom(8), "little")
+        x, channel, weight = (
+            np.empty((n, self.dims)),
+            np.empty(n, np.int64),
+            np.empty(n),
+        )
+        self._check(
+            self._library.madnis_generate(
+                self._handle,
+                ctypes.c_int64(n),
+                ctypes.c_uint64(seed),
+                pointer(x),
+                pointer(channel),
+                pointer(weight),
+            )
+        )
+        return x, channel, weight
 
     def select_channels(self, r: np.ndarray) -> np.ndarray:
         """

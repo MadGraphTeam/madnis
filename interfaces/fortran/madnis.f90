@@ -9,7 +9,7 @@ module madnis
    use, intrinsic :: iso_fortran_env, only: error_unit
    implicit none
    private
-   public :: madnis_sampler, madnis_trainer, madnis_error_message
+   public :: madnis_sampler, madnis_trainer, madnis_integral, madnis_error_message
 
    type :: madnis_sampler
       type(c_ptr), private :: handle = c_null_ptr
@@ -21,6 +21,7 @@ module madnis
       procedure :: load
       procedure :: free
       procedure :: set_threads
+      procedure :: generate
       procedure :: channel_probs
       procedure :: select_channels
       procedure, private :: sample_f64, sample_f32, prob_f64, prob_f32, weights_f64, weights_f32
@@ -82,6 +83,20 @@ module madnis
       integer(c_int) function c_weight_dims(sampler) bind(c, name="madnis_weight_dims")
          import
          type(c_ptr), value :: sampler
+      end function
+      integer(c_int) function c_generate(sampler, n, seed, x, channel, weight) bind(c, name="madnis_generate")
+         import
+         type(c_ptr), value :: sampler
+         integer(c_int64_t), value :: n, seed
+         real(c_double), intent(out) :: x(*), weight(*)
+         integer(c_int64_t), intent(out) :: channel(*)
+      end function
+      integer(c_int) function c_integral(n, channel, value, integral, error) bind(c, name="madnis_integral")
+         import
+         integer(c_int64_t), value :: n
+         type(c_ptr), value :: channel
+         real(c_double), intent(in) :: value(*)
+         real(c_double), intent(out) :: integral, error
       end function
       subroutine c_channel_probs(sampler, probs) bind(c, name="madnis_channel_probs")
          import
@@ -279,6 +294,57 @@ contains
       class(madnis_sampler), intent(inout) :: self
       integer, intent(in) :: threads
       if (c_associated(self%handle)) call c_set_threads(self%handle, int(threads, c_int))
+   end subroutine
+
+   ! points with weights, such that the integral of f is the mean of weight * f(x)
+   subroutine generate(self, seed, x, weight, channel, ierr)
+      class(madnis_sampler), intent(in) :: self
+      integer, intent(in) :: seed
+      real(c_double), intent(out), contiguous :: x(:, :), weight(:)
+      integer, intent(out), optional :: channel(:)
+      integer, intent(out), optional :: ierr
+      integer(c_int64_t), allocatable :: c_channel(:)
+      integer(c_int64_t) :: n
+      logical :: valid
+      n = size(x, 2, kind=c_int64_t)
+      valid = c_associated(self%handle) .and. size(x, 1) == self%dims .and. size(weight, kind=c_int64_t) == n
+      if (present(channel)) valid = valid .and. size(channel, kind=c_int64_t) == n
+      if (.not. valid) then
+         call finish(.true., "generate: no flow is loaded or the sizes of the arrays are wrong", ierr)
+         return
+      end if
+      allocate (c_channel(n))
+      if (c_generate(self%handle, n, int(seed, c_int64_t), x, c_channel, weight) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      if (present(channel)) channel = int(c_channel) + 1
+      call finish(.false., "", ierr)
+   end subroutine
+
+   ! integral and its error for the points from generate, where value = weight * f(x). Without the channels,
+   ! the error is too large for a flow with several channels
+   subroutine madnis_integral(value, integral, error, channel, ierr)
+      real(c_double), intent(in), contiguous :: value(:)
+      real(c_double), intent(out) :: integral, error
+      integer, intent(in), optional :: channel(:)
+      integer, intent(out), optional :: ierr
+      integer(c_int64_t), allocatable, target :: c_channel(:)
+      type(c_ptr) :: channel_pointer
+      channel_pointer = c_null_ptr
+      if (present(channel)) then
+         if (size(channel) /= size(value)) then
+            call finish(.true., "madnis_integral: the sizes of the arrays are wrong", ierr)
+            return
+         end if
+         c_channel = int(channel, c_int64_t) - 1
+         channel_pointer = c_loc(c_channel)
+      end if
+      if (c_integral(size(value, kind=c_int64_t), channel_pointer, value, integral, error) /= 0) then
+         call finish(.true., library_message(), ierr)
+         return
+      end if
+      call finish(.false., "", ierr)
    end subroutine
 
    function channel_probs(self) result(probs)
@@ -550,11 +616,7 @@ contains
       integer(c_int64_t), allocatable :: c_channel(:)
       logical :: valid
       valid = c_associated(self%handle) .and. size(x, 1) == self%dims
-      if (present(channel)) then
-         valid = valid .and. size(channel) == size(x, 2)
-      else
-         valid = valid .and. self%channels == 1
-      end if
+      if (present(channel)) valid = valid .and. size(channel) == size(x, 2)
       if (.not. valid) then
          call finish(.true., "sample: there is no flow or the sizes of the arrays are wrong", ierr)
          return

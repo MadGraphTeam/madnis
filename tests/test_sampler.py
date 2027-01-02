@@ -11,7 +11,7 @@ import torch.nn as nn
 import madnis.sampler
 from madnis.integrator import ChannelGrouping, Integrand, Integrator
 from madnis.nn import MLP, Flow, MixedFlow
-from madnis.sampler import Sampler, cpu_library
+from madnis.sampler import Sampler, cpu_library, integral
 
 pytestmark = pytest.mark.skipif(
     cpu_library() is None, reason="madnis was installed without C++ kernels"
@@ -78,7 +78,9 @@ def test_integrator(tmp_path, grouping, dtype, rtol):
             integrand,
             3,
             channel_count=4,
-            channel_grouping=ChannelGrouping([None, 0, None, None]) if grouping else None,
+            channel_grouping=(
+                ChannelGrouping([None, 0, None, None]) if grouping else None
+            ),
         ),
         channel_grouping_mode="uniform" if grouping else "none",
         cwnet_kwargs=dict(units=19, activation=nn.LeakyReLU),
@@ -144,7 +146,9 @@ def test_unsupported_export(tmp_path):
         Flow(2, activation=nn.Tanh).export(path)
     for cwnet in (MLP(2, 3, activation=nn.Tanh), nn.Linear(2, 3)):
         with pytest.raises(ValueError, match="channel weight network"):
-            Integrator(Integrand(integrand, 2, channel_count=3), cwnet=cwnet).export(path)
+            Integrator(Integrand(integrand, 2, channel_count=3), cwnet=cwnet).export(
+                path
+            )
     discrete = Integrator(
         Integrand(integrand, 3, channel_count=2, discrete_dims=[4]),
         train_channel_weights=False,
@@ -178,13 +182,105 @@ def test_errors(tmp_path, monkeypatch):
     path.write_bytes(b"something else")
     with pytest.raises(RuntimeError, match="was not written by this version"):
         Sampler(path)
-    for damaged in (data[:-8], data + data[:8], data[:40], data[:8] + b"\xff" + data[9:]):
+    for damaged in (
+        data[:-8],
+        data + data[:8],
+        data[:40],
+        data[:8] + b"\xff" + data[9:],
+    ):
         path.write_bytes(damaged)
         with pytest.raises(RuntimeError, match="The file is damaged"):
             Sampler(path)
     monkeypatch.setattr(madnis.sampler, "cpu_library", lambda: None)
     with pytest.raises(RuntimeError, match="without the C\\+\\+ kernels"):
         Sampler(path)
+
+
+@pytest.mark.parametrize("channels", [1, 5])
+def test_generate(tmp_path, channels):
+    torch.manual_seed(1)
+    integrand = Integrand(
+        lambda x, c=None: x[:, 0], 3, channel_count=None if channels == 1 else channels
+    )
+    integrator = Integrator(integrand)
+    randomize(integrator)
+    if channels > 1:
+        integrator.active_channels_mask[3] = False
+        # one of the channels has a very small probability
+        variances = torch.tensor([[1.0, 4.0, 1e-12, 1.0, 9.0]]).double()
+        integrator.integration_history.store(variances, variances, 0 * variances + 9)
+    integrator.export(tmp_path / "flow")
+    sampler = Sampler(tmp_path / "flow")
+    n = 10000
+    x, channel, weight = sampler.generate(n, seed=5)
+    counts = np.bincount(channel, minlength=channels)
+    if channels > 1:
+        assert np.all(np.diff(channel) >= 0)
+        assert counts[2] == 2 and counts[3] == 0
+        assert counts[[0, 1, 4]] == pytest.approx(n * np.array([1, 2, 3]) / 6, abs=3)
+
+    # compare to the other functions in double precision
+    _, prob = sampler.prob(x, channel)
+    alpha = sampler.channel_weights(x)[np.arange(n), channel]
+    np.testing.assert_allclose(weight, alpha / prob * n / counts[channel], rtol=2e-3)
+
+    # the integral and its error, with enough points in all channels
+    if channels > 1:
+        variances[0, 2] = 1.0
+        integrator.integration_history.store(variances, variances, 0 * variances + 9e9)
+        integrator.export(tmp_path / "flow")
+    x, channel, weight = Sampler(tmp_path / "flow").generate(n, seed=5)
+    integrals = [integral(weight * x[:, 0], channel)]
+    for threads, seed in ((3, 5), (1, 6), (1, None), (1, None)):
+        sampler = Sampler(tmp_path / "flow", threads=threads)
+        x, channel, weight = sampler.generate(n, seed)
+        assert x.min() > 0 and x.max() < 1
+        integrals.append(integral(weight * x[:, 0], channel))
+    for result, error in integrals:
+        assert abs(result - 0.5) < 5 * error
+    assert integrals[0] == pytest.approx(integrals[1], rel=1e-5)
+    assert len({result for result, _ in integrals[1:]}) == 4
+    assert integral(weight * x[:, 0])[0] == pytest.approx(integrals[-1][0])
+
+
+def test_integral():
+    # two channels with different numbers of points
+    value, channel = np.array([1.0, 3.0, 10.0, 10.0, 16.0]), np.array([0, 0, 1, 1, 1])
+    variance = 2 * np.var(value[:2], ddof=1) + 3 * np.var(value[2:], ddof=1)
+    result, error = integral(value, channel)
+    assert result == pytest.approx(value.mean())
+    assert error == pytest.approx(np.sqrt(variance) / 5)
+    # the error is not known for a single point
+    result, error = integral(value[1:], channel[1:])
+    assert result == pytest.approx(value[1:].mean()) and np.isnan(error)
+    with pytest.raises(RuntimeError, match="must be positive"):
+        integral([])
+    with pytest.raises(RuntimeError, match="There is no channel -1"):
+        integral(value, channel - 1)
+    with pytest.raises(ValueError, match="for channel"):
+        integral(value, channel[1:])
+
+
+def test_generate_errors(tmp_path):
+    path = tmp_path / "flow"
+    Flow(3, dims_c=1).export(path)
+    with pytest.raises(RuntimeError, match="has a condition"):
+        Sampler(path).generate(10)
+    integrator = Integrator(
+        Integrand(lambda x, c: (x[:, 0], x[:, :1]), 2, channel_count=3, remapped_dim=1)
+    )
+    integrator.export(path)
+    with pytest.raises(RuntimeError, match="input of the channel weights is not x"):
+        Sampler(path).generate(10)
+    integrator = Integrator(Integrand(lambda x, c: x[:, 0], 2, channel_count=3))
+    integrator.export(path)
+    with pytest.raises(RuntimeError, match="per channel is needed, so 3"):
+        Sampler(path).generate(2)
+    assert list(Sampler(path).generate(3)[1]) == [0, 1, 2]
+    integrator.active_channels_mask[:] = False
+    integrator.export(path)
+    with pytest.raises(RuntimeError, match="no channels that are used"):
+        Sampler(path).generate(10)
 
 
 def test_import_without_torch():
@@ -209,7 +305,9 @@ def trained_flow(tmp_path_factory):
 
 
 def test_python_example(trained_flow):
-    check_example(sys.executable, str(INTERFACES / "examples" / "example.py"), trained_flow)
+    check_example(
+        sys.executable, str(INTERFACES / "examples" / "example.py"), trained_flow
+    )
 
 
 @pytest.mark.skipif(shutil.which("cmake") is None, reason="needs cmake")

@@ -73,13 +73,6 @@ private:
     std::map<std::string, std::string> values_;
 };
 
-using Random = std::mt19937_64;
-// uniform random number between 0 and 1, which are never returned
-template <class T> INLINE T uniform(Random& random) {
-    constexpr int bits = std::numeric_limits<T>::digits - 1;
-    return (T(random() >> (64 - bits)) + T(0.5)) / T(uint64_t(1) << bits);
-}
-
 // Threads that wait for the next loop. Starting new ones takes too long for small training steps
 class Pool {
 public:
@@ -851,10 +844,7 @@ int madnis_trainer_weight_dims(const madnis_trainer* trainer) {
 }
 void madnis_trainer_set_learning_rate(madnis_trainer* trainer, double rate) { trainer->learning_rate = rate; }
 int madnis_trainer_sample(madnis_trainer* trainer, int64_t n, double* x, int64_t* channel) {
-    return guard([&] {
-        if (!channel && trainer->model.channels > 1) throw std::runtime_error("The array for the channels is missing");
-        trainer->sample(n, x, channel);
-    });
+    return guard([&] { trainer->sample(n, x, channel); });
 }
 int madnis_trainer_adapt_grid(
     madnis_trainer* trainer, int64_t n, const double* f, const double* y, const double* prior
