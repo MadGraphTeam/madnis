@@ -792,3 +792,25 @@ def test_zero_integrand(channels):
     assert status.integration.rel_error == 0.0
     for before, after in zip(weights, integrator.parameters()):
         assert torch.equal(before, after)
+
+
+def test_no_denormal_numbers():
+    """
+    If a gradient vanishes, its running mean in the optimizer is set to zero before it becomes a denormal
+    number, because these numbers are very slow
+    """
+    torch.manual_seed(0)
+    integrand = Integrand(lambda x, c: two_peaks(x), input_dim=2, channel_count=3)
+    integrator = Integrator(integrand, batch_size=64)
+    integrator.train(99)
+    state = integrator.optimizer.state[integrator.flow.subnets[0].weights[0]]
+    state["exp_avg"].fill_(1e-35)
+    state["exp_avg_sq"][0] = 1.0
+    integrator.optimizer.zero_grad()
+    integrator._flush_optimizer_state()
+    assert (state["exp_avg"] == 0).all() and (state["exp_avg_sq"][0] == 1).all()
+    state["exp_avg"].fill_(1e-35)
+    integrator.train(1)  # calls it in every 100th step
+    for state in integrator.optimizer.state.values():
+        for value in state.values():
+            assert ((value == 0) | (value.abs() >= 1e-30)).all()

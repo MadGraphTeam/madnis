@@ -512,6 +512,7 @@ class Integrator(nn.Module):
             self.optimizer = optimizer
         else:
             self.optimizer = optimizer(parameters)
+        self._optimizer_steps = 0
         if scheduler is None or isinstance(scheduler, LRScheduler):
             self.scheduler = scheduler
         else:
@@ -937,6 +938,17 @@ class Integrator(nn.Module):
         with self._timed("optimization"):
             return self._optimization_step_untimed(samples)
 
+    def _flush_optimizer_state(self):
+        """
+        Sets very small numbers in the state of the optimizer to zero. If a gradient vanishes, for
+        example for an inactive unit of a subnet, its running mean decays and would become a
+        denormal number after several hundred steps. CPUs are very slow for these numbers.
+        """
+        for state in self.optimizer.state.values():
+            for value in state.values():
+                if torch.is_tensor(value) and value.device.type == "cpu":
+                    value.masked_fill_(value.abs() < 1e-30, 0)
+
     def _optimization_step_untimed(
         self,
         samples: SampleBatch,
@@ -984,6 +996,9 @@ class Integrator(nn.Module):
                     else 0.0
                 )
             self.optimizer.step()
+            self._optimizer_steps += 1
+            if self._optimizer_steps % 100 == 0:
+                self._flush_optimizer_state()
         return loss_value, means, variances, counts
 
     def _clip_gradients(self) -> torch.Tensor:

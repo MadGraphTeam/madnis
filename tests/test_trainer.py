@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import sys
+import time
 import warnings
 
 import numpy as np
@@ -295,6 +296,21 @@ def test_training(tmp_path, channels, precision):
     continued = Trainer(path=tmp_path / "flow", learning_rate=1e-4)
     x, _ = continued.sample(1000)
     assert continued.train(function(x)) < 0.1 * losses[0]
+
+
+def test_no_denormal_numbers():
+    """
+    The training does not become slower if gradients vanish. Their running mean would become a denormal
+    number otherwise, which is very slow
+    """
+    trainer = Trainer(2, 20, units=64)
+    times = []
+    for _ in range(1200):
+        x, _ = trainer.sample(40)
+        start = time.perf_counter()
+        trainer.train(np.exp(-10 * np.square(x - 0.4).sum(axis=1)))
+        times.append(time.perf_counter() - start)
+    assert np.median(times[-200:]) < 1.5 * np.median(times[:200])
 
 
 @pytest.mark.parametrize("channels, loss", [(1, "kl"), (3, "kl"), (3, "variance")])

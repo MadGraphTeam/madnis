@@ -330,6 +330,22 @@ protected:
 namespace madnis {
 namespace {
 
+// Updates n parameters with Adam. This is not a lambda function, because GCC does not vectorize it there
+template <class T>
+__attribute__((noinline)) void adam_step(
+    std::size_t n, const T* __restrict grad, T size, T norm, T* __restrict value, T* __restrict mean, T* __restrict square
+) {
+    const T rate1 = T(1 - 0.9), rate2 = T(1 - 0.999), keep2 = T(0.999), eps = T(1e-8);
+    for (std::size_t j = 0; j < n; ++j) {
+        const T m = mean[j] + rate1 * (grad[j] - mean[j]);
+        // Without a gradient, for example for inactive units, the mean would become a denormal number, which
+        // is very slow
+        mean[j] = std::abs(m) < T(1e-30) ? T(0) : m;
+        square[j] = keep2 * square[j] + rate2 * grad[j] * grad[j];
+        value[j] -= size * mean[j] / (std::sqrt(square[j]) * norm + eps);
+    }
+}
+
 template <class T> class Training : public madnis_trainer {
 public:
     Training(Model start, Random random, Options& options, bool loaded)
@@ -763,7 +779,6 @@ private:
         const double beta1 = 0.9, beta2 = 0.999;
         const T size = T(learning_rate / (1 - std::pow(beta1, double(step_))));
         const T norm = T(1 / std::sqrt(1 - std::pow(beta2, double(step_))));
-        const T rate1 = T(1 - beta1), rate2 = T(1 - beta2), keep2 = T(beta2), eps = T(1e-8);
         const std::size_t block = 1 << 14;
         std::vector<std::pair<Parameter*, std::size_t>> tasks;
         for (Parameter& p : parameters_)
@@ -771,14 +786,10 @@ private:
         parallel(model.flow.threads, int64_t(tasks.size()), Pool::run, [&](int64_t i) {
             Parameter& p = *tasks[i].first;
             const std::size_t begin = tasks[i].second, n = std::min(block, p.grad.size() - begin);
-            T *__restrict value = p.value->data() + begin, *__restrict mean = p.mean.data() + begin;
-            T *__restrict square = p.square.data() + begin;
-            const T* __restrict grad = p.grad.data() + begin;
-            for (std::size_t j = 0; j < n; ++j) {
-                mean[j] += rate1 * (grad[j] - mean[j]);
-                square[j] = keep2 * square[j] + rate2 * grad[j] * grad[j];
-                value[j] -= size * mean[j] / (std::sqrt(square[j]) * norm + eps);
-            }
+            adam_step(
+                n, p.grad.data() + begin, size, norm, p.value->data() + begin, p.mean.data() + begin,
+                p.square.data() + begin
+            );
         });
     }
 
