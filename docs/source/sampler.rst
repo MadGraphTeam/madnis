@@ -2,7 +2,7 @@ Sampler
 =======
 
 The sampler uses a trained flow without PyTorch, in C, C++, Fortran, Rust, or in Python with numpy only. The flow
-comes from a :doc:`trainer`, or from a file. This page describes its functions. See :doc:`other-languages` to
+comes from a :doc:`trainer` in the same program, or from a file. This page describes its functions. See :doc:`other-languages` to
 build the library and for complete programs.
 
 A flow that was trained in Python is saved with ``export``:

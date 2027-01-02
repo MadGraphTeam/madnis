@@ -1,6 +1,6 @@
 """
-Training of flows without PyTorch, for functions that are not written in PyTorch. Together with the C++
-kernels, this module only needs numpy. The same interface is available for C, C++, Fortran and Rust.
+Python interface to the training in the C++ library, to compare it to the Integrator. It is not part of the
+package, because the Integrator does the same in Python.
 """
 
 import ctypes
@@ -9,7 +9,7 @@ from ctypes import byref, c_double, c_int64
 
 import numpy as np
 
-from .sampler import Library, Sampler, as_array, pointer
+from madnis.sampler import Library, Sampler, as_array, pointer
 
 
 class Trainer(Library):

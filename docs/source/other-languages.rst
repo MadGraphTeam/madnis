@@ -44,30 +44,25 @@ Functions with a Python interface
 ---------------------------------
 
 The ``Integrator`` can train a flow for every function that can be called from Python, for example with pybind11,
-f2py, PyO3 or ctypes. Nothing else is needed, and the library below is not used. The integrand only has to convert
-the points and the values:
+f2py, PyO3 or ctypes. Nothing else is needed, and the library below is not used. The function does not have to
+support PyTorch. If it only works with numpy, MadNIS converts the points and the values automatically:
 
 .. code-block:: python
 
     import numpy as np
-    import torch
     from madnis.integrator import Integrator
 
     # replace this by the function from your own module
     def function(x):
         return np.exp(-10 * np.square(x - 0.4).sum(axis=1)) * (1 + x[:, 0])
 
-    def integrand(x):
-        f = function(x.cpu().double().numpy())
-        return torch.as_tensor(f, dtype=x.dtype, device=x.device)
-
-    integrator = Integrator(integrand, dims=4)
+    integrator = Integrator(function, dims=4)
     integrator.train(300)
     integrator.export("flow.madnis")  # only to sample in another program
 
-The function gets all points of a batch in one array with the shape (points, components). Evaluate them in one
-call, because a loop over the points in Python is slow. For a Fortran array with the shape (components, points),
-use the transposed array, which does not copy the points.
+The function gets all points of a batch in one array with the shape (points, components), in double precision.
+Evaluate them in one call, because a loop over the points in Python is slow. For a Fortran function with the shape
+(components, points), use ``lambda x: fortran_function(x.T)``, which does not copy the points.
 
 Building the library
 --------------------

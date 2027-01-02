@@ -244,6 +244,9 @@ device. Tensors created inside the integrand should therefore use the device of 
 example ``torch.zeros(len(x), device=x.device)`` or ``x.new_zeros(len(x))``. This also holds for
 the VEGAS pre-training.
 
+The integrand can also be written in numpy, or in another language with a Python interface. If it does not support
+PyTorch tensors, it is called with numpy arrays, and the results are converted, see :doc:`other-languages`.
+
 
 Storing and loading trained models
 ----------------------------------

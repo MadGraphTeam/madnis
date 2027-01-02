@@ -1,9 +1,12 @@
 """Tests for the Integrand wrapper and the channel grouping"""
 
+import warnings
+
+import numpy as np
 import pytest
 import torch
 
-from madnis.integrator import ChannelGrouping, Integrand
+from madnis.integrator import ChannelGrouping, Integrand, Integrator
 
 
 def test_channel_grouping():
@@ -162,3 +165,91 @@ def test_update_active_channels_mask_without_grouping():
     mask = torch.tensor([True, False, True])
     integrand.update_active_channels_mask(mask)
     torch.testing.assert_close(received[0], mask)
+
+
+def numpy_peak(x):
+    assert isinstance(x, np.ndarray) and x.dtype == np.float64
+    return np.exp(-10 * np.square(x - 0.4).sum(axis=1))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_numpy_function(dtype):
+    """functions that need numpy arrays give the same results as functions in PyTorch"""
+
+    def torch_peak(x):
+        return torch.exp(-10 * (x - 0.4).square().sum(dim=1))
+
+    integrals = []
+    for function in (torch_peak, numpy_peak):
+        torch.manual_seed(0)
+        integrator = Integrator(function, dims=2, batch_size=100, dtype=dtype)
+        integrator.train(20)
+        integrals.append(integrator.integrate(1000))
+    assert integrals[1] == pytest.approx(integrals[0], rel=1e-3)
+    samples = integrator.sample(100)
+    assert samples.func_vals.dtype == dtype
+    torch.testing.assert_close(samples.func_vals, torch_peak(samples.x))
+
+
+def test_numpy_function_with_all_features():
+    calls, values = [], np.empty(10)
+
+    def function(x, channel):
+        calls.append(type(x))
+        x, channel = np.asarray(x), np.asarray(channel)
+        values[:] = x[:, 0] * (1 + channel)
+        return values, x[:, :1], np.stack([x[:, 0], 1 - x[:, 0]], axis=1)
+
+    integrand = Integrand(
+        function,
+        input_dim=2,
+        channel_count=2,
+        remapped_dim=1,
+        has_channel_weight_prior=True,
+        bounds=[[1, 3], [0, 1]],
+    )
+    channel = torch.randint(2, (10,))
+    results = []
+    for _ in range(3):
+        x = torch.rand((10, 2), requires_grad=True)
+        f, y, alpha = integrand(x, channel)
+        x = 1 + 2 * x.detach()[:, 0]
+        torch.testing.assert_close(f, 2 * x * (1 + channel))
+        torch.testing.assert_close(y, x[:, None])
+        torch.testing.assert_close(alpha, torch.stack([x, 1 - x], dim=1))
+        results.append((f, f.clone()))
+    # the function returns the same array in every call
+    for f, copy in results:
+        torch.testing.assert_close(f, copy)
+    # it supports tensors, but returns arrays
+    assert calls == [torch.Tensor] + 3 * [np.ndarray]
+
+
+def test_numpy_function_that_accepts_tensors():
+    """there are no warnings if numpy functions are used, also if they could be called with tensors"""
+    integrand = Integrand(lambda x: np.exp(-x[:, 0]), input_dim=2)
+    x = torch.rand((10, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(2):
+            torch.testing.assert_close(integrand(x, None)[0], torch.exp(-x[:, 0]))
+
+
+def test_error_in_torch_function():
+    """an error is not hidden by the attempt to use numpy, and only happens in the first call"""
+    calls = []
+
+    def function(x):
+        calls.append(type(x))
+        if len(calls) != 3:
+            raise ValueError(f"call {len(calls)}")
+        return x[:, 0]
+
+    integrand = Integrand(function, input_dim=2)
+    x = torch.rand((10, 2))
+    with pytest.raises(ValueError, match="call 1"):
+        integrand(x, None)
+    torch.testing.assert_close(integrand(x, None)[0], x[:, 0])
+    with pytest.raises(ValueError, match="call 4"):
+        integrand(x, None)
+    assert calls == [torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor]

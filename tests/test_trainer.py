@@ -20,9 +20,9 @@ from madnis.integrator.integrator import SampleBatch
 from madnis.integrator.vegas_grid import VegasGrid
 from madnis.nn import Flow
 from madnis.sampler import Sampler, cpu_library
-from madnis.trainer import Trainer
 
-from .test_sampler import INTERFACES, check_example
+from .native_trainer import Trainer
+from .test_sampler import INTERFACES
 
 pytestmark = pytest.mark.skipif(
     cpu_library() is None, reason="madnis was installed without C++ kernels"
@@ -467,11 +467,6 @@ def test_errors(tmp_path):
     assert Sampler(path).channels == 3
 
 
-def test_import_without_torch():
-    code = "import sys, madnis.trainer; assert 'torch' not in sys.modules"
-    subprocess.run([sys.executable, "-c", code], check=True)
-
-
 def check_training(path, *command):
     """Runs an example for the training, and then checks the flow"""
     output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
@@ -481,14 +476,6 @@ def check_training(path, *command):
     integral, error = integrate(Sampler(path), function)
     assert error < 2e-5
     assert abs(integral - 0.11848898) < 5 * error
-
-
-def test_python_example(tmp_path):
-    path = str(tmp_path / "flow")
-    check_training(
-        path, sys.executable, str(INTERFACES / "examples" / "train.py"), path
-    )
-    check_example(sys.executable, str(INTERFACES / "examples" / "sample.py"), path)
 
 
 @pytest.mark.skipif(shutil.which("cmake") is None, reason="needs cmake")

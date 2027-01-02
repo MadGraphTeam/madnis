@@ -1,10 +1,68 @@
+import warnings
 from collections.abc import Callable
 from typing import Literal
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from .channel_grouping import ChannelGrouping
+
+
+class FunctionAdapter:
+    """
+    Calls a function with PyTorch tensors, or with numpy arrays if it does not support tensors. This
+    is determined in the first call: a function that raises an exception for tensors, or returns
+    numpy arrays, is called again with numpy arrays.
+    """
+
+    def __init__(self, function: Callable):
+        """
+        Args:
+            function: function with tensors or arrays as arguments and return values. The first
+                argument contains floating point numbers
+        """
+        self.function = function
+        self.uses_numpy: bool | None = None  # not known before the first call
+
+    def __call__(self, *args: torch.Tensor):
+        if self.uses_numpy is None:
+            return self._first_call(*args)
+        return self._call_numpy(*args) if self.uses_numpy else self.function(*args)
+
+    def _first_call(self, *args: torch.Tensor):
+        try:
+            with warnings.catch_warnings():
+                # numpy functions accept tensors in some cases, but this is deprecated
+                warnings.filterwarnings("error", message=".*__array_wrap__")
+                result = self.function(*args)
+        except Exception as error:
+            try:
+                result = self._call_numpy(*args)
+            except Exception:
+                # it does not work with numpy either, so the first error is the relevant one
+                raise error from None
+            self.uses_numpy = True
+            return result
+        results = result if isinstance(result, tuple) else (result,)
+        self.uses_numpy = any(isinstance(value, np.ndarray) for value in results)
+        return self._call_numpy(*args) if self.uses_numpy else result
+
+    def _call_numpy(self, *args: torch.Tensor):
+        x = args[0]
+        arrays = (
+            (arg.double() if arg.is_floating_point() else arg).numpy()
+            for arg in (arg.detach().cpu() for arg in args)
+        )
+        result = self.function(*arrays)
+
+        # the values are copied, because the function could use the same array in every call
+        def convert(value):
+            return torch.tensor(np.asarray(value), dtype=x.dtype, device=x.device)
+
+        if isinstance(result, tuple):
+            return tuple(convert(value) for value in result)
+        return convert(result)
 
 
 class Integrand(nn.Module):
@@ -54,6 +112,11 @@ class Integrand(nn.Module):
                   - ``y`` is the point after applying a channel-dependent mapping, shape
                     (n, remapped_dim)
                   - ``alpha`` is the prior channel weight, shape (n, channel_count).
+
+                The function can be written in PyTorch or numpy. A function that does not support
+                PyTorch tensors is called with numpy arrays in double precision on the CPU, and its
+                results are converted. This is determined in the first call, in which the function
+                can be evaluated twice. Functions that include the sampling need PyTorch.
             input_dim: dimension of the integration space
             bounds: List of pairs ``[lower bound, upper bound]`` of the integration interval for
                 all continuous dimensions, i.e. excluding the discrete dimensions. The integrand
@@ -172,6 +235,7 @@ class Integrand(nn.Module):
             function with signature ``(x, c) -> (f, y, alpha)``, where ``y`` and ``alpha`` can
             be None
         """
+        function = FunctionAdapter(function)
         if self.channel_count is None:
 
             def wrapped(x, channels):

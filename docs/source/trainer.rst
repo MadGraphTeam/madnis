@@ -1,40 +1,26 @@
 Trainer
 =======
 
-The trainer trains flows without PyTorch, in C, C++, Fortran, Rust, or in Python with numpy only. The training
-step is the same as in the ``Integrator`` class. This page describes its options and functions. See
-:doc:`other-languages` to build the library and for complete programs.
+The trainer trains flows directly in programs written in C, C++, Fortran and Rust. The training step is the same as
+in the ``Integrator`` class, which should be used in Python. This page describes the options and functions of the
+trainer. See :doc:`other-languages` to build the library and for complete programs.
 
 The program asks for points, evaluates the function in its own way, and returns the values. The examples on this
-page are in Python, but the functions have the same names in all languages (only ``sampler`` is called
-``get_sampler`` in Fortran):
+page are in C++, but the functions have the same names in all languages (only ``sampler`` is called ``get_sampler``
+in Fortran):
 
-.. code-block:: python
+.. code-block:: cpp
 
-    import numpy as np
-    from madnis.trainer import Trainer
+   madnis::Trainer trainer(dims, channels, "learning_rate=3e-3 threads=8");
+   for (int step = 0; step < 1000; ++step) {
+       trainer.sample(n, x.data());
+       // compute the values f of the function for the n points
+       const double loss = trainer.train(n, f.data());
+   }
+   trainer.save("flow.madnis");
 
-    def function(x):
-        return np.exp(-10 * np.square(x - 0.4).sum(axis=1)) * (1 + x[:, 0])
-
-    trainer = Trainer(dims=4, channels=3, learning_rate=3e-3)
-    for step in range(200):
-        x, channel = trainer.sample(1000)
-        loss = trainer.train(function(x))
-    print(trainer.integral())
-    trainer.save("flow.madnis")
-
-``integral`` is an estimate from the last training steps, to follow the training. For the final result, generate
-new points with the trained flow:
-
-.. code-block:: python
-
-    from madnis.sampler import integral
-
-    x, channel, weight = trainer.sampler().generate(100000)
-    print(integral(weight * function(x), channel))
-
-See :doc:`sampler` for more about this.
+``trainer.integral()`` returns an estimate of the integral from the last training steps, to follow the training. For
+the final result, generate new points with the trained flow, see :doc:`sampler`.
 
 Function
 --------
@@ -53,18 +39,13 @@ As in Python, the flow can be initialized with a VEGAS grid, which needs far few
 do this, call ``adapt_grid`` instead of ``train`` in the first steps. The points for the next step are then
 sampled with the grid. This is most useful for functions with narrow peaks:
 
-.. code-block:: python
+.. code-block:: cpp
 
-    trainer = Trainer(dims=4, channels=3)
-    for step in range(200):
-        x, channel = trainer.sample(3000 if step < 7 else 1000)
-        if step < 7:
-            trainer.adapt_grid(function(x))
-        else:
-            trainer.train(function(x))
+   if (step < 5) trainer.adapt_grid(n, f.data());
+   else trainer.train(n, f.data());
 
 ``adapt_grid`` has the same arguments as ``train``, but does not return a loss. It can only be used for a new
-flow, before the first call of ``train``.
+flow, before the first call of ``train``. It can be useful to take more points in these steps.
 
 Expensive functions
 -------------------
@@ -72,21 +53,19 @@ Expensive functions
 For an expensive function, use the same points for several training steps. With the option ``buffer``, the last
 points of every channel are stored, and ``replay`` does one more training step with some of them:
 
-.. code-block:: python
+.. code-block:: cpp
 
-    trainer = Trainer(dims=4, channels=3, buffer=10000)
-    for step in range(50):
-        x, channel = trainer.sample(1000)
-        trainer.train(function(x))
-        for _ in range(4):
-            trainer.replay(1000)
+   madnis::Trainer trainer(dims, channels, "buffer=10000");
+   // in every step
+   trainer.train(n, f.data());
+   for (int i = 0; i < 4; ++i) trainer.replay(n);
 
 The points from the steps with ``adapt_grid`` are stored as well.
 
 Options
 -------
 
-The options have the form ``name=value``, separated by spaces. In Python, they are keyword arguments.
+The options have the form ``name=value``, separated by spaces.
 
 .. list-table::
    :header-rows: 1
@@ -140,12 +119,10 @@ The options have the form ``name=value``, separated by spaces. In Python, they a
      - large values lead to a fast adaptation of the grid, small ones to a stable one
 
 The options for the size of the networks can only be used for a new flow. To continue the training of a flow
-from a file, use ``trainer%load(path, options)`` in Fortran, ``madnis::Trainer(path, options)`` in C++,
-``Trainer::load(path, options)`` in Rust, and ``Trainer(path=path)`` in Python. The file does not contain the
-state of the optimizer.
+from a file, use ``trainer%load(path, options)`` in Fortran, ``madnis::Trainer(path, options)`` in C++, and
+``Trainer::load(path, options)`` in Rust. The file does not contain the state of the optimizer.
 
-The ``Integrator`` class has more features, for example GPUs, discrete dimensions and channel dropping. A flow
-that was trained there and saved with ``export`` can be used as well.
+The ``Integrator`` class in Python has more features, for example GPUs, discrete dimensions and channel dropping.
 
 .. _gpu-functions:
 

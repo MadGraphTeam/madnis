@@ -19,7 +19,6 @@ package:
 
 * :doc:`madnis.integrator`
 * :doc:`madnis.nn`
-* :doc:`madnis.trainer`
 * :doc:`madnis.sampler`
 
 Citation
@@ -64,5 +63,4 @@ If you use this code or parts of it, please cite:
 
    madnis.integrator
    madnis.nn
-   madnis.trainer
    madnis.sampler

@@ -11,7 +11,7 @@ There are two independent parts, which need neither Python nor PyTorch:
 | C and C++ | `madnis/native/madnis.h` | `examples/sample.cpp` | `examples/train.cpp` |
 | Fortran | `fortran/madnis.f90` | `examples/sample.f90` | `examples/train.f90` |
 | Rust | `rust` | `rust/examples/sample.rs` | `rust/examples/train.rs` |
-| Python, only with numpy | `madnis.sampler.Sampler`, `madnis.trainer.Trainer` | `examples/sample.py` | `examples/train.py` |
+| Python, without PyTorch | `madnis.sampler.Sampler` | `examples/sample.py` | |
 
 Build the library and the examples for C++ and Fortran:
 
